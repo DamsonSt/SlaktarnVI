@@ -678,6 +678,76 @@ fn a_descriptor_of_numbers_is_title_memory_read_through_the_directory() {
     }
 }
 
+/// With every node missed (`VICTORY_BVH_MISS`) nothing is asked of title
+/// memory, and on the card a box enters no child and a triangle is missed;
+/// in a shadow program a box enters the stand-in triangle, which is hit.
+#[test]
+fn a_node_test_that_misses_every_node_reads_nothing() {
+    use super::lower::intersect::{OCCLUDER, OCCLUDER_AT, OCCLUSION, TEST_MISS, TRIANGLE_MISS};
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_MISS.set(false);
+            OCCLUSION.set(false);
+        }
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _reset = Reset;
+    TEST_MISS.set(true);
+    let (scene, batches) = scene();
+    for shadow in [false, true] {
+        OCCLUSION.set(shadow);
+        for wide in [true, false] {
+            let (memory, _) = build(wide, WHOLE).expect("lowers over title memory");
+            assert!(!memory.root_srvs.contains(&super::SLOT_MEMORY));
+            assert!(!memory.root_uavs.contains(&super::SLOT_FAULTS));
+        }
+        let (shader, _) = build(true, Descriptor::Table).expect("lowers over a table");
+        let Ok(host) = Host::new(false) else {
+            eprintln!("no SM 6.6 hardware device; skipped");
+            return;
+        };
+        let (root, pso) = host.compute_pipeline(&shader).expect("a pipeline");
+        for batch in &batches {
+            let data = buffer(&scene, batch, 0);
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![(0, Root::Constants(vec![0; 5]))],
+                        views: &[
+                            View::Buffer {
+                                data: &data,
+                                stride: Stride::Raw,
+                            },
+                            View::RawUav(4 * THREADS),
+                        ],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .expect("a dispatch");
+            for (t, case) in batch.iter().enumerate() {
+                let want = match case {
+                    None => BEFORE,
+                    Some((_, 4 | 5, _)) if shadow => {
+                        [OCCLUDER, bvh::NONE, bvh::NONE, bvh::NONE]
+                    }
+                    Some((_, 4 | 5, _)) => [bvh::NONE; 4],
+                    Some((_, 0..=3, ray)) if shadow => {
+                        [(ray.extent * OCCLUDER_AT).min(1e38), 1.0, 0.25, 0.25].map(f32::to_bits)
+                    }
+                    Some(_) => TRIANGLE_MISS.map(f32::to_bits),
+                };
+                assert_eq!(out[0][4 * t..4 * t + 4], want, "shadow {shadow}: {case:x?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_structure_that_returns_triangle_ids_is_refused_by_name() {
     // Triangle return mode 0 (bit 24 of dword 3 clear): the last two

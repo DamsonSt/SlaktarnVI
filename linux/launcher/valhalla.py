@@ -465,6 +465,48 @@ KEY_LIST = [
 ]
 
 
+# Model detail and effect quality: VIctory-xmem's presets without their shadow rows (those are
+# SHADOWS, a choice of their own), upscaling and ray tracing.
+DETAIL: dict[str, tuple[str, dict[str, str]]] = {
+    "game": ("The game's own", {}),
+    "high": ("High", {"LOD_SCALE": "0.5", "SMALL_CULL": "2.5", "VEHICLE_LOD_BIAS": "0.5",
+                      "VOLUMETRIC_QUALITY": "3", "TREE_QUALITY": "3", "WORLD_DIST_SCALE": "0.8"}),
+    "medium": ("Medium", {"LOD_SCALE": "0.35", "SMALL_CULL": "5.0", "VEHICLE_LOD_BIAS": "1.5",
+                          "LOW_VOLUMETRIC": "1", "VOLUMETRIC_QUALITY": "2", "TREE_QUALITY": "2",
+                          "WORLD_DIST_SCALE": "0.45"}),
+    "low": ("Low", {"LOD_SCALE": "0.10", "SMALL_CULL": "12.0", "VEHICLE_LOD_BIAS": "2.5",
+                    "LOW_VOLUMETRIC": "1", "VOLUMETRIC_QUALITY": "1", "TREE_QUALITY": "1", "TREE_TESS": "0",
+                    "FOLIAGE_TIER": "0", "TESS_LOW": "1", "ITER_TIER": "0", "WORLD_DIST_SCALE": "0.35"}),
+    "potato": ("Lowest", {"LOD_SCALE": "0.05", "SMALL_CULL": "16.0", "VEHICLE_LOD_BIAS": "4.0",
+                          "LOW_VOLUMETRIC": "1", "VOLUMETRIC_QUALITY": "0", "TREE_QUALITY": "0", "TREE_TESS": "0",
+                          "FOLIAGE_TIER": "0", "TESS_LOW": "1", "ITER_TIER": "0", "WORLD_DIST_SCALE": "0.25"}),
+}
+SHADOWS: dict[str, tuple[str, dict[str, str]]] = {
+    "game": ("The game's own", {}),
+    "reduced": ("Reduced", {"LOW_SHADOWS": "1024", "SHADOW_CASCADES": "2"}),
+    "low": ("Low", {"LOW_SHADOWS": "768", "SHADOW_CASCADES": "1", "SHADOW_DIST": "low",
+                    "GRASS_SHADOWS": "0", "SHADOW_EXTRAS": "0"}),
+    "lowest": ("Lowest", {"LOW_SHADOWS": "512", "SHADOW_CASCADES": "1", "SHADOW_DIST": "low",
+                          "GRASS_SHADOWS": "0", "SHADOW_EXTRAS": "0"}),
+}
+CARD_READS = {"auto": "Automatic", "1": "By the card", "0": "By the processor"}
+# Experimental speed switches, off unless chosen: the setting, its VICTORY_ names, its title and text.
+EXPERIMENTS: tuple[tuple[str, tuple[str, ...], str, str], ...] = (
+    ("late_fence", ("LATE_FENCE",), "Late fence submission",
+     "Sends work behind another queue's fence instead of having the processor wait for it. Helped some worst frames."),
+    ("parts_one_call", ("PARTS_ONE_CALL",), "Joined GPU submissions",
+     "A submission's parts go to the graphics card in one call."),
+    ("keep_host_buffers", ("KEEP_HOST_BUFFERS",), "Keep command memory",
+     "Keeps the driver's command memory instead of freeing it and growing it again."),
+    ("record_lookups", ("RECORD_PLACES", "RECORD_RANGES"), "Faster texture and buffer lookups",
+     "Shaders find textures and buffers with fewer reads. Prepare the shaders again after a change."),
+    ("grouped_loads", ("UNIFORM_GUEST_LOADS", "CLUSTER_GUEST_LOADS"), "Grouped memory loads",
+     "Cheaper memory reads in shaders where it is proven safe. Prepare the shaders again after a change."),
+    ("heap_span_index", ("HEAP_SPAN_INDEX",), "Buffer bounds index",
+     "Keeps buffer bounds up to date as they change instead of working them all out again."),
+)
+
+
 @dataclass
 class Settings:
     preset: str = "S70"
@@ -475,8 +517,21 @@ class Settings:
     fsr_quality: str = "Quality"
     fsr4: bool = True  # FSR 4 (machine learning, RDNA 4) in place of FSR 3.1
     frame_generation: bool = False
+    fg_vsync: bool = False  # frame generation waits for the screen
     frame_cap: str = "60 fps"
     reflections_hold: bool = True
+    rt_off_shadows: bool = True  # without ray tracing: rays miss, shadow rays are blocked
+    sky_miss_skip: bool = True  # without ray tracing: no sky light for reflections that miss
+    tearing: bool = True  # frames are shown as soon as they are ready
+    detail: str = "game"  # DETAIL
+    shadows: str = "game"  # SHADOWS
+    card_reads: str = "auto"  # CARD_READS: how title memory on the card is read
+    late_fence: bool = False  # EXPERIMENTS
+    parts_one_call: bool = False
+    keep_host_buffers: bool = False
+    record_lookups: bool = False
+    grouped_loads: bool = False
+    heap_span_index: bool = False
     ui_4k: bool = True  # the HUD and menus at their 4K size when the output is smaller
     ambient: float = 0.8
     ray_tracing: bool = False  # experimental, about a third slower
@@ -637,6 +692,8 @@ def launch_env(s: Settings) -> dict[str, str]:
         "VICTORY_FRAME_INTERVAL_MS": dict(FRAME_CAPS).get(s.frame_cap, "16.667"),
         "VICTORY_AMBIENT": f"{s.ambient:g}",
         "VICTORY_AMBIENT_REFLECT": "1" if s.reflections_hold else "0",
+        "VICTORY_BVH_MISS": "1" if s.rt_off_shadows else "0",
+        "VICTORY_RAYMISS_SKIP": "1" if s.sky_miss_skip else "0",
         "VICTORY_PANEL": ("compact" if s.stats_overlay_style == "compact" else "1") if s.stats_overlay else "0",
         "SKIP_INTRO": "1" if s.skip_intro else "0",
         "GAME_DIR": str(s.game_path()),
@@ -651,6 +708,14 @@ def launch_env(s: Settings) -> dict[str, str]:
         "VICTORY_GRAY_WAITING": "1",
         "VICTORY_NEUTRAL_ALPHA": "127",
     }
+    env["VICTORY_TEARING"] = "1" if s.tearing else "0"
+    for table, chosen in ((DETAIL, s.detail), (SHADOWS, s.shadows)):
+        env.update({f"VICTORY_{k}": v for k, v in table.get(chosen, ("", {}))[1].items()})
+    if s.card_reads in ("0", "1"):
+        env["VICTORY_CARD_PULL"] = s.card_reads
+    for name, switches, _, _ in EXPERIMENTS:
+        if getattr(s, name):
+            env.update({f"VICTORY_{k}": "1" for k in switches})
     # The interface on a plane of its own, laid out for 4K: below it the HUD and menus came out 1.5 to 2
     # times too large (issue 41 of SlaktarnVI). With frame generation also at 4K: what lies on the plane
     # is not interpolated with the world, so the HUD stands still.
@@ -685,6 +750,7 @@ def launch_env(s: Settings) -> dict[str, str]:
             env["PROTON_FSR4_UPGRADE"] = "1"
         if s.frame_generation:
             env["VICTORY_FIDELITYFX_FRAMEGEN"] = "1"
+            env["VICTORY_FG_VSYNC"] = "1" if s.fg_vsync else "0"
     if s.ray_tracing:
         env["RT"] = "1"
     return env
@@ -1270,6 +1336,20 @@ def run_window() -> int:
             self.frame_generation = Toggle()
             rows.add("Frame generation", "More frames on screen, but the real rate falls a lot on this build (20 to 23 fps while driving, "
                      "37 without): not recommended yet.", self.frame_generation)
+            self.fg_vsync = Toggle()
+            rows.add("Frame generation V-Sync", "No tearing, but the real rate is held to half the screen's refresh rate or less.",
+                     self.fg_vsync)
+            rows = group(v, "Detail")
+            self.detail = QComboBox()
+            for key, (name, _) in DETAIL.items():
+                self.detail.addItem(name, key)
+            rows.add("Detail and effects", "Draw distance of models, small objects, vehicles, trees and volumetrics. "
+                     "Lower is faster, with more pop-in.", self.detail)
+            self.shadows = QComboBox()
+            for key, (name, _) in SHADOWS.items():
+                self.shadows.addItem(name, key)
+            rows.add("Shadow quality", "Size, number and reach of the shadow maps. Lower is faster and softer.",
+                     self.shadows)
             rows = group(v, "Lighting")
             slider = QWidget()
             sh = QHBoxLayout(slider)
@@ -1285,6 +1365,13 @@ def run_window() -> int:
             self.reflections_hold = Toggle()
             rows.add("Hold reflections", "Keeps reflections to the light around them: no open-sky glow indoors.",
                      self.reflections_hold)
+            self.rt_off_shadows = Toggle()
+            rows.add("Solid shadows without ray tracing", "Traced shadows count as blocked and other rays find nothing. "
+                     "No effect with ray tracing on. Shaders are made again after a change.",
+                     self.rt_off_shadows)
+            self.sky_miss_skip = Toggle()
+            rows.add("No sky light in missed reflections", "Leaves out the pass that gives missed reflections the sky's light. "
+                     "No effect with ray tracing on.", self.sky_miss_skip)
             self.ray_tracing = Toggle()
             rows.add("Ray tracing", "The game's ray-traced indirect light and reflections, about a third slower.",
                      self.ray_tracing)
@@ -1292,7 +1379,21 @@ def run_window() -> int:
             self.stack.addWidget(area)
 
         def build_performance(self) -> None:
-            area, v = page("Performance", "What is shown and written while playing.")
+            area, v = page("Performance", "Frame rate, and what is shown and written while playing.")
+            rows = group(v, "Frame rate")
+            self.tearing = Toggle()
+            rows.add("Allow tearing", "Frames are shown as soon as they are ready. A screen without FreeSync may tear.",
+                     self.tearing)
+            self.card_reads = QComboBox()
+            for key, name in CARD_READS.items():
+                self.card_reads.addItem(name, key)
+            rows.add("Reading video memory", "Automatic lets the card copy only where the processor reads it slowly.",
+                     self.card_reads)
+            rows = group(v, "Experimental speed switches")
+            self.experiments = {}
+            for key, _, title, text in EXPERIMENTS:
+                self.experiments[key] = Toggle()
+                rows.add(title, text, self.experiments[key])
             rows = group(v, "While playing")
             self.stats_overlay = Toggle()
             rows.add("Stats overlay", "Rendered FPS (not including generated frames) and the frame's parts. "
@@ -1478,11 +1579,13 @@ def run_window() -> int:
         # Settings <-> widgets.
         def toggles(self) -> list:
             return [self.fullscreen, self.ui_4k, self.fsr4, self.frame_generation, self.reflections_hold, self.ray_tracing,
+                    self.rt_off_shadows, self.sky_miss_skip, self.fg_vsync, self.tearing, *self.experiments.values(),
                     self.stats_overlay, self.skip_intro, self.hw_log,
                     self.keyboard_mouse, self.mouse_invert_y, self.music]
 
         def connect_changes(self) -> None:
-            for w in (self.resolution, self.frame_cap, self.upscaler, self.fsr_quality, self.key_guide, self.stats_overlay_style):
+            for w in (self.resolution, self.frame_cap, self.upscaler, self.fsr_quality, self.key_guide, self.stats_overlay_style,
+                      self.detail, self.shadows, self.card_reads):
                 w.currentIndexChanged.connect(self.changed)
             for w in self.toggles():
                 w.toggled.connect(self.changed)
@@ -1498,11 +1601,19 @@ def run_window() -> int:
             self.ambient.setValue(int(round(s.ambient * 100)))
             self.ui_4k.setChecked(s.ui_4k)
             self.reflections_hold.setChecked(s.reflections_hold)
+            self.rt_off_shadows.setChecked(s.rt_off_shadows)
+            self.sky_miss_skip.setChecked(s.sky_miss_skip)
+            self.tearing.setChecked(s.tearing)
+            for w, value in ((self.detail, s.detail), (self.shadows, s.shadows), (self.card_reads, s.card_reads)):
+                w.setCurrentIndex(max(0, w.findData(value)))
+            for key, w in self.experiments.items():
+                w.setChecked(getattr(s, key))
             self.ray_tracing.setChecked(s.ray_tracing)
             self.upscaler.setCurrentIndex(max(0, self.upscaler.findData(s.upscaler)))
             self.fsr_quality.setCurrentIndex(max(0, self.fsr_quality.findData(s.fsr_quality)))
             self.fsr4.setChecked(s.fsr4)
             self.frame_generation.setChecked(s.frame_generation)
+            self.fg_vsync.setChecked(s.fg_vsync)
             self.stats_overlay.setChecked(s.stats_overlay)
             self.stats_overlay_style.setCurrentIndex(max(0, self.stats_overlay_style.findData(s.stats_overlay_style)))
             self.skip_intro.setChecked(s.skip_intro)
@@ -1529,11 +1640,20 @@ def run_window() -> int:
             s.ambient = self.ambient.value() / 100
             s.ui_4k = self.ui_4k.isChecked()
             s.reflections_hold = self.reflections_hold.isChecked()
+            s.rt_off_shadows = self.rt_off_shadows.isChecked()
+            s.sky_miss_skip = self.sky_miss_skip.isChecked()
+            s.tearing = self.tearing.isChecked()
+            s.detail = self.detail.currentData()
+            s.shadows = self.shadows.currentData()
+            s.card_reads = self.card_reads.currentData()
+            for key, w in self.experiments.items():
+                setattr(s, key, w.isChecked())
             s.ray_tracing = self.ray_tracing.isChecked()
             s.upscaler = self.upscaler.currentData()
             s.fsr_quality = self.fsr_quality.currentData()
             s.fsr4 = self.fsr4.isChecked()
             s.frame_generation = self.frame_generation.isChecked()
+            s.fg_vsync = self.fg_vsync.isChecked()
             s.stats_overlay = self.stats_overlay.isChecked()
             s.stats_overlay_style = self.stats_overlay_style.currentData()
             s.skip_intro = self.skip_intro.isChecked()
@@ -1551,7 +1671,7 @@ def run_window() -> int:
         def refresh(self) -> None:
             s = self.s
             fsr = self.upscaler.currentData() == "fsr" and fsr_there()
-            for w in (self.fsr_quality, self.fsr4, self.frame_generation):
+            for w in (self.fsr_quality, self.fsr4, self.frame_generation, self.fg_vsync):
                 w.setEnabled(fsr)
             self.ambient_label.setText(f"{self.ambient.value() / 100:.2f}")
             for bar, value in ((self.mouse_sens, self.mouse_sens_label), (self.mouse_sens_y, self.mouse_sens_y_label),
@@ -1767,6 +1887,8 @@ def run_window() -> int:
             self.console_out.clear()
             steps = [["bash", str(BASE / "run-xmem.sh"), "shaders"], ["bash", str(BASE / "run-xmem.sh"), "warm"]]
             env = dict(os.environ)
+            # (The settings too: some change how shaders are translated.)
+            env.update(launch_env(self.s))
             env.update({"EXE": str(EXE), "GAME_DIR": str(self.s.game_path()), "VALHALLA_HOME": str(STORE),
                         "LOG": str(LOG_DIR / "prepare.log")})
             LOG_DIR.mkdir(parents=True, exist_ok=True)

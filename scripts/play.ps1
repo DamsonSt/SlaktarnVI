@@ -2,6 +2,8 @@
 #   scripts\play.ps1 -Exe <path of your own copy's executable>
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
 # -Fsr4K        PC FidelityFX 4.1.2 at 3840x2160 (quality, balanced or performance)
+# -NoShadowFix  without ray tracing: rays walk the unbuilt structures as before (VICTORY_BVH_MISS=0)
+# -SkyMiss      without ray tracing: run the reflections' sky-light miss pass (VICTORY_RAYMISS_SKIP=0)
 # -Build        target\diag (the default, the build all measurements are of) or target\release
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
@@ -10,9 +12,13 @@ param(
     [switch]$RayTracing,
     [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr4K,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
+    [switch]$NoShadowFix,
+    [switch]$SkyMiss,
     [hashtable]$More = @{}
 )
-$settings = @{ VICTORY_D3D12_DRED = 'light' }
+$settings = @{ VICTORY_D3D12_DRED = 'light'; VICTORY_BVH_MISS = '1'; VICTORY_RAYMISS_SKIP = '1' }
+if ($NoShadowFix) { $settings.VICTORY_BVH_MISS = '0' }
+if ($SkyMiss) { $settings.VICTORY_RAYMISS_SKIP = '0' }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 if ($Fsr4K) { $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant() }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }

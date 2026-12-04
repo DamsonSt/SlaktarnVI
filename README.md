@@ -408,6 +408,10 @@ One generated frame for each real one (2x), with FSR. On this base the real rate
 real fps while driving, 37 without), so it is off in the presets and not recommended yet. Motion looks smoother
 with it; the title still reacts at its real rate.
 
+Switches: `VICTORY_FG_VSYNC=1` waits for the screen (off: frames may tear without FreeSync),
+`VICTORY_FG_BUFFERS=8` (2 to 8) back buffers, `VICTORY_FG_GROW=0` makes the generator again at every change of the
+render size, `VICTORY_FG_PAUSE=0` waits for queued frames whenever a frame has no new upscale.
+
 ## Keyboard and mouse
 
 On in the launcher (**Controls**). **Click into the window** to hold the mouse; **F2**, **Esc** or **Alt+Tab**
@@ -472,6 +476,23 @@ What the launcher sets, for runs without it. Any of these in the environment win
 | `VICTORY_CARD_POOL=0` | Small card buffers each in memory of their own again |
 | `VICTORY_SKIP_BINK=intro` | Skip the movies of the first 90 s (logos, intro); `intro,<seconds>` for another time; `1` every movie that plays once (the TVs too), `all` the menu's too (launcher: Skip the intro) |
 | `RT=1` | The title's ray tracing |
+
+### Frame rate
+
+Ported from [VIctory-xmem](https://github.com/lobomfz/VIctory-xmem), but for tearing. Not measured on this build.
+All but tearing are off, or left to the title, unless set. Launcher: Graphics (detail, shadows) and Performance.
+
+| Setting | What it does |
+|---|---|
+| `VICTORY_TEARING=1` | Frames are shown as soon as they are ready; `0` waits for the screen (on) |
+| `VICTORY_LOD_SCALE` (0.05 to 1), `VICTORY_SMALL_CULL` (0.25 to 128), `VICTORY_VEHICLE_LOD_BIAS` (-2 to 4), `VICTORY_WORLD_DIST_SCALE` (0.05 to 1) | Draw distance and culling: fewer draws, more pop-in |
+| `VICTORY_VOLUMETRIC_QUALITY`, `VICTORY_TREE_QUALITY` (0 to 3), `VICTORY_LOW_VOLUMETRIC=1`, `VICTORY_TREE_TESS=0`, `VICTORY_TESS_LOW=1`, `VICTORY_FOLIAGE_TIER=0`, `VICTORY_ITER_TIER=0` | Effect quality |
+| `VICTORY_LOW_SHADOWS` (512 to 2048), `VICTORY_SHADOW_CASCADES` (1 to 3), `VICTORY_SHADOW_DIST=low`, `VICTORY_GRASS_SHADOWS=0`, `VICTORY_SHADOW_EXTRAS=0` | Shadow quality |
+| `VICTORY_CARD_PULL` (0, 1) | Title memory on the card is read by the processor or by the card's copies; unset, by copies only where the processor reads it slowly |
+| `VICTORY_LATE_FENCE=1` | Experimental: submits behind another queue's fence without waiting on the processor |
+| `VICTORY_PARTS_ONE_CALL=1`, `VICTORY_KEEP_HOST_BUFFERS=1` | Experimental: a submission's parts in one call; command memory kept |
+| `VICTORY_RECORD_PLACES=1`, `VICTORY_RECORD_RANGES=1`, `VICTORY_UNIFORM_GUEST_LOADS=1`, `VICTORY_CLUSTER_GUEST_LOADS=1` | Experimental: cheaper shader memory reads. Prepare the shaders again after a change |
+| `VICTORY_HEAP_SPAN_INDEX=1` | Experimental: buffer bounds kept up to date as descriptors change |
 
 ## Troubleshooting
 

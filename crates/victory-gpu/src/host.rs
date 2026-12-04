@@ -705,8 +705,8 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
 
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
 
-/// The host GPU if it is made already.
-#[cfg(feature = "diagnostics")]
+/// The host GPU if it is made already (for what may run while it is made:
+/// `crate::pull::read`).
 pub(crate) fn made_host() -> Option<&'static Host> {
     HOST.get()?.as_ref()
 }
@@ -1221,9 +1221,77 @@ pub(crate) const ALLOCATOR_TRIM: u64 = 60;
 pub(crate) static ALLOCATOR_TRIMS: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Remakes for age left out with [`keep_host_buffers`] on: of lists' allocators,
+/// of preludes'. One per allocator and [`ALLOCATOR_TRIM`], as many as the
+/// remakes it spared.
+pub(crate) static ALLOCATOR_KEPT: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether an allocator made `age_ms` ago is made anew at its reset: past
+/// [`ALLOCATOR_TRIM`], unless host command memory is kept (`keep`) and the
+/// card's memory is within its budget (`over_budget` false).
+fn remake_for_age(age_ms: u64, keep: bool, over_budget: bool) -> bool {
+    age_ms >= ALLOCATOR_TRIM * 1000 && (!keep || over_budget)
+}
+
+/// Whether the command memory host lists and preludes hold is kept rather
+/// than given back and made again: `VICTORY_KEEP_HOST_BUFFERS=1`.
+///
+/// What an allocator holds is the driver's (RADV's) command memory: each
+/// command buffer's command blocks (80 KiB, doubled as a recording outgrows
+/// them, the largest kept at a reset) and its upload block (16 KiB, doubled
+/// likewise), each a buffer of its own in the card's memory. An allocator
+/// made anew (every [`ALLOCATOR_TRIM`] seconds for each list, [`allocator_refresh`])
+/// frees all of them when the old one is dropped, and the new one's command
+/// buffers grow back block by block, each growth freeing the smaller block at
+/// the next reset. Every free unmaps the buffer from the card's address space,
+/// and the kernel's page-table update for an unmap waits for all work queued in
+/// the process's address space; the next submission waits for that update and
+/// flushes the card's TLB (kernel trace n29: 120 such buffers made and 150 freed
+/// a second in play, on the list threads and at resets on the landing threads;
+/// some 380 of 834 graphics jobs in 5 s that flushed the TLB came right after
+/// such frees). With this on, allocators are not made anew for age while the
+/// card's memory is within its budget: a list's command memory stays at the
+/// largest it recorded, as between two remakes it grows to anyway.
+pub(crate) fn keep_host_buffers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_KEEP_HOST_BUFFERS");
+        tracing::info!(on, "host command memory kept (VICTORY_KEEP_HOST_BUFFERS)");
+        on
+    })
+}
+
+/// Whether the card's memory in use was at or over its budget at a look at
+/// most a tenth of a second ago (no budget known: not over).
+pub(crate) fn card_over_budget_lately() -> bool {
+    // The tenth of a second of the last look, counted from 1, and its answer
+    // in the lowest bit.
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tenth = now_ms() / 100 + 1;
+    let last = LAST.load(Ordering::Relaxed);
+    if last >> 1 == tenth {
+        return last & 1 != 0;
+    }
+    let over = host()
+        .and_then(|h| h.video_memory())
+        .is_some_and(|[budget, used, ..]| budget != 0 && used >= budget);
+    LAST.store((tenth << 1) | u64::from(over), Ordering::Relaxed);
+    over
+}
+
 fn allocator_refresh(slot: &mut Aged, count: &std::sync::atomic::AtomicU64) -> bool {
     let now = now_ms();
-    if now.saturating_sub(slot.1) < ALLOCATOR_TRIM * 1000 {
+    let age = now.saturating_sub(slot.1);
+    if age < ALLOCATOR_TRIM * 1000 {
+        return false;
+    }
+    let keep = keep_host_buffers();
+    if !remake_for_age(age, keep, keep && card_over_budget_lately()) {
+        // Kept: counted once a trim period, as a remake it spares.
+        slot.1 = now;
+        let preludes = std::ptr::eq(count, &ALLOCATOR_TRIMS[1]);
+        ALLOCATOR_KEPT[usize::from(preludes)].fetch_add(1, Ordering::Relaxed);
         return false;
     }
     let Some(host) = host() else {
@@ -1244,6 +1312,110 @@ fn allocator_refresh(slot: &mut Aged, count: &std::sync::atomic::AtomicU64) -> b
             slot.1 = now;
             false
         }
+    }
+}
+
+/// Command allocators made and let go a second, by why, from the counts
+/// since the start: [made with a new host list, with a new prelude, remade
+/// for age (lists, preludes); let go with a host list dropped, a prelude let
+/// go; remakes for age left out ([`keep_host_buffers`])]. Each allocator made
+/// is driver command memory made (a command buffer's 80 KiB command block and
+/// 16 KiB upload block, and more as they grow); each one let go frees what it
+/// held, an unmap of each block from the card's address space (and remade
+/// ones are both).
+fn command_memory_rates(
+    before: &[u64; COMMAND_COUNTS],
+    now: &[u64; COMMAND_COUNTS],
+    secs: f64,
+) -> [f64; COMMAND_COUNTS] {
+    std::array::from_fn(|i| now[i].saturating_sub(before[i]) as f64 / secs.max(1e-3))
+}
+
+const COMMAND_COUNTS: usize = 7;
+
+fn command_counts() -> [u64; COMMAND_COUNTS] {
+    let l = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
+    [
+        l(&LISTS[0]),
+        l(&LISTS[1]),
+        l(&ALLOCATOR_TRIMS[0]),
+        l(&ALLOCATOR_TRIMS[1]),
+        l(&LISTS_GONE),
+        l(&PRELUDE_POOL_STATS[2]),
+        l(&ALLOCATOR_KEPT[0]) + l(&ALLOCATOR_KEPT[1]),
+    ]
+}
+
+/// The line of [`command_memory_rates`], each second.
+fn command_memory_line() {
+    static LAST: Mutex<Option<(crate::clock::Instant, [u64; COMMAND_COUNTS])>> = Mutex::new(None);
+    let now = command_counts();
+    let at = crate::clock::Instant::now();
+    let before = LAST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace((at, now));
+    let Some((then, before)) = before else {
+        return;
+    };
+    let rates = command_memory_rates(&before, &now, at.duration_since(then).as_secs_f64());
+    let [lists, pre, aged, aged_pre, gone, pre_gone, kept] = rates;
+    let made = lists + pre + aged + aged_pre;
+    let let_go = aged + aged_pre + gone + pre_gone;
+    tracing::info!(
+        "host command allocators a second (each with the driver's command memory, buffers made or freed and \
+         mapped or unmapped on the card): made {made:.1} (new host lists {lists:.1}, new preludes {pre:.1}, \
+         remade for age {:.1}), let go {let_go:.1} (remade for age {:.1}, host lists dropped {gone:.1}, \
+         preludes let go {pre_gone:.1}); remakes for age left out {kept:.1} (VICTORY_KEEP_HOST_BUFFERS {})",
+        aged + aged_pre,
+        aged + aged_pre,
+        if keep_host_buffers() { "on" } else { "off" },
+    );
+}
+
+#[cfg(test)]
+mod keep_tests {
+    use super::{ALLOCATOR_TRIM, COMMAND_COUNTS, command_memory_rates, remake_for_age};
+
+    const AGE: u64 = ALLOCATOR_TRIM * 1000;
+
+    #[test]
+    fn young_allocators_are_kept_either_way() {
+        for keep in [false, true] {
+            for over in [false, true] {
+                assert!(!remake_for_age(AGE - 1, keep, over));
+                assert!(!remake_for_age(0, keep, over));
+            }
+        }
+    }
+
+    #[test]
+    fn old_allocators_are_remade_without_the_switch() {
+        assert!(remake_for_age(AGE, false, false));
+        assert!(remake_for_age(AGE * 10, false, true));
+    }
+
+    #[test]
+    fn with_the_switch_old_allocators_stay_within_the_budget() {
+        assert!(!remake_for_age(AGE, true, false));
+        assert!(!remake_for_age(u64::MAX, true, false));
+    }
+
+    #[test]
+    fn with_the_switch_old_allocators_go_past_the_budget() {
+        assert!(remake_for_age(AGE, true, true));
+    }
+
+    #[test]
+    fn rates_are_differences_a_second() {
+        let before = [10, 0, 5, 1, 100, 0, 7];
+        let now = [20, 0, 5, 3, 160, 0, 7];
+        let r = command_memory_rates(&before, &now, 2.0);
+        assert_eq!(r, [5.0, 0.0, 0.0, 1.0, 30.0, 0.0, 0.0]);
+        // A count that went down (none should) is no negative rate.
+        let r = command_memory_rates(&now, &before, 1.0);
+        assert!(r.iter().all(|&v| v >= 0.0));
+        assert_eq!(r.len(), COMMAND_COUNTS);
     }
 }
 
@@ -1897,9 +2069,14 @@ impl Counted {
     }
 }
 
+/// Host lists dropped since the start (with their allocators, and the
+/// driver's command memory those hold).
+static LISTS_GONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Drop for Counted {
     fn drop(&mut self) {
         ALIVE[0].fetch_sub(1, Ordering::Relaxed);
+        LISTS_GONE.fetch_add(1, Ordering::Relaxed);
         self.used();
     }
 }
@@ -2819,6 +2996,173 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
 /// bytes under an earlier part's declared writes would go missing).
 pub(crate) const JOINS: (usize, usize) = (8, 48);
 
+/// Whether the parts of submissions joined in one ([`JOINS`]) go to the
+/// queue in one call, a list of ours that waits for everything before it
+/// and makes it seen standing between each two of them, instead of in calls
+/// of their own (`VICTORY_PARTS_ONE_CALL=1`; off by default). Only with
+/// enhanced barriers (`crate::waits::precise`): the wait is a global
+/// barrier, all syncs, all accesses.
+///
+/// Why: every call to the queue is a submission of its own to the kernel,
+/// and the card stands between two of them. Three RGP frames (the cinematic
+/// camera, 4K, 24 fps): ~45 such submissions a frame for ~17 flights (the
+/// rest are joined parts), the graphics queue idle 2.1-7.8 ms a frame, all
+/// of it at the boundaries between them: about 8 us at each, and 0.1-2.3 ms
+/// at 3 to 13 of them, although in two of the three frames the next
+/// submission had been made 7 to 40 ms before (so nothing of ours was late).
+/// One call per flight makes ~19 boundaries a frame of the ~45.
+///
+/// What a call boundary gave between the parts, the barrier gives too: what
+/// was sent before is done, and its writes seen, before what follows starts.
+/// (vkd3d-proton also does a resource's first-use layout transition at the
+/// start of the call that first uses it, now possibly before an earlier
+/// part; it leaves that out for placed render targets and depth, which is
+/// where it could clobber an alias.)
+fn parts_in_one_call() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = crate::switch::on("VICTORY_PARTS_ONE_CALL");
+        let on = asked && crate::waits::precise();
+        if asked {
+            tracing::info!(
+                on,
+                "joined parts of submissions go to the queue in one call, a barrier between them \
+                 (VICTORY_PARTS_ONE_CALL; needs enhanced barriers)"
+            );
+        }
+        on
+    })
+}
+
+/// Since the last frame-rate line, of submissions sent ahead: calls to the
+/// queue; places where a joined part begins inside a submission; of those,
+/// the ones sent in the same call as the part before them, behind a barrier
+/// ([`parts_in_one_call`]).
+static PART_CALLS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+const CALLS_MADE: usize = 0;
+const CALLS_CUTS: usize = 1;
+const CALLS_BEHIND: usize = 2;
+
+/// Where, in `len` lists cut into parts at `cuts` (the first list of each
+/// part after the first, in order), a wait for everything before goes when
+/// the parts go in one call: once at each cut with lists on both sides.
+fn barriers_at(len: usize, cuts: &[usize]) -> Vec<usize> {
+    let mut at: Vec<usize> = cuts.iter().copied().filter(|&c| c > 0 && c < len).collect();
+    at.sort_unstable();
+    at.dedup();
+    at
+}
+
+/// `lists` with what `barrier` makes in front of each place of `at` (in
+/// order, each less than the number of lists).
+fn with_barriers<T>(lists: Vec<T>, at: &[usize], mut barrier: impl FnMut() -> T) -> Vec<T> {
+    let mut out = Vec::with_capacity(lists.len() + at.len());
+    let mut next = at.iter().peekable();
+    for (i, list) in lists.into_iter().enumerate() {
+        while next.next_if(|&&c| c == i).is_some() {
+            out.push(barrier());
+        }
+        out.push(list);
+    }
+    out
+}
+
+#[cfg(test)]
+mod part_call_tests {
+    use super::{barriers_at, with_barriers};
+
+    /// A barrier between every two parts with lists on both sides, never in
+    /// front of the first list or behind the last, once where parts with
+    /// no lists of their own leave several cuts at one place.
+    #[test]
+    fn barriers_go_between_parts_only() {
+        assert_eq!(barriers_at(10, &[3, 7]), [3, 7]);
+        assert_eq!(barriers_at(10, &[0, 3, 3, 10]), [3]);
+        assert_eq!(barriers_at(10, &[]), [] as [usize; 0]);
+        assert_eq!(barriers_at(0, &[0]), [] as [usize; 0]);
+        assert_eq!(barriers_at(4, &[2, 1]), [1, 2]);
+    }
+
+    /// The lists keep their order, a barrier in front of each cut.
+    #[test]
+    fn barriers_stand_in_front_of_each_part() {
+        let lists: Vec<String> = (0..6).map(|i| i.to_string()).collect();
+        let mut made = 0;
+        let out = with_barriers(lists.clone(), &barriers_at(6, &[2, 5, 5]), || {
+            made += 1;
+            format!("b{made}")
+        });
+        assert_eq!(out, ["0", "1", "b1", "2", "3", "4", "b2", "5"]);
+        assert_eq!(with_barriers(lists.clone(), &[], || unreachable!()), lists);
+        // As the calls would have been: the same lists, in the same order.
+        let calls: Vec<String> = out.into_iter().filter(|l| !l.starts_with('b')).collect();
+        assert_eq!(calls, lists);
+    }
+
+    /// On the host device: three parts in one call, each copying what the
+    /// one before it wrote, with the barrier lists of `Host::parts_in_one`
+    /// between them; what comes out at the end is what went in.
+    #[cfg(windows)]
+    #[test]
+    fn parts_in_one_call_run_in_order_on_the_card() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+        use windows::core::Interface;
+        let Some(host) = super::host() else {
+            return;
+        };
+        const BYTES: usize = 1 << 20;
+        let made: Option<Vec<_>> = (0..4).map(|_| host.shared_buffer(BYTES as u64)).collect();
+        let Some(buffers) = made else {
+            return;
+        };
+        let pattern: Vec<u8> = (0..BYTES).map(|i| (i * 7 + i / 4096) as u8).collect();
+        // SAFETY: mapped host buffers of BYTES each.
+        unsafe {
+            std::ptr::copy_nonoverlapping(pattern.as_ptr(), buffers[0].1, BYTES);
+            for (_, at) in &buffers[1..] {
+                std::ptr::write_bytes(*at, 0, BYTES);
+            }
+        }
+        let made: windows::core::Result<Vec<_>> = (0..3).map(|_| host.new_list()).collect();
+        let Ok(parts) = made else {
+            return;
+        };
+        for (i, part) in parts.iter().enumerate() {
+            // SAFETY: open lists; buffers of BYTES each, common, promoted for copies.
+            unsafe {
+                part.list
+                    .CopyBufferRegion(&buffers[i + 1].0, 0, &buffers[i].0, 0, BYTES as u64)
+            };
+            part.close();
+        }
+        let lists: Vec<Option<ID3D12CommandList>> =
+            parts.iter().map(|p| p.list.cast().ok()).collect();
+        let mut pooled = Vec::new();
+        let at = super::barriers_at(lists.len(), &[1, 2]);
+        let Ok(one) = host.parts_in_one(lists, &at, &mut pooled) else {
+            panic!("no barrier lists were made");
+        };
+        assert_eq!((one.len(), pooled.len()), (5, 2));
+        // SAFETY: closed lists; a fence and an event of our own.
+        unsafe {
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let event = CreateEventW(None, false, false, None).unwrap();
+            host.queue.ExecuteCommandLists(&one);
+            host.queue.Signal(&fence, 1).unwrap();
+            fence.SetEventOnCompletion(1, event).unwrap();
+            WaitForSingleObject(event, INFINITE);
+            let _ = windows::Win32::Foundation::CloseHandle(event);
+            assert!(host.device.GetDeviceRemovedReason().is_ok());
+            let out = std::slice::from_raw_parts(buffers[3].1, BYTES);
+            assert!(out == &pattern[..], "the last part saw what the first wrote");
+            super::preludes_sent(pooled, 0, host.fence.GetCompletedValue());
+        }
+        parts.iter().for_each(|p| p.reset());
+    }
+}
+
 /// Whether the part `next` can be prepared together with `ahead`, which goes
 /// before it and has not been sent: nothing done on the CPU for it reads what
 /// those give their shaders, write back or write when they are done, and it
@@ -2882,6 +3226,21 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     LINE_MOVED.notify_one();
     RELAY_MOVED.notify_one();
     true
+}
+
+/// Whether `fence` will reach `value` once the flights already sent to the
+/// host queue have run (`VICTORY_LATE_FENCE=1`). On a single FIFO host queue,
+/// a waiting queue can submit right behind the in-flight signal without
+/// stalling the sender thread for the GPU to drain.
+pub(crate) fn late_fence_met(fence: usize, value: u64) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_LATE_FENCE").is_some_and(|v| v == "1")) {
+        return false;
+    }
+    let line = line();
+    line.line
+        .iter()
+        .any(|item| matches!(item, Late::Signal(f, v) if *f == fence && *v >= value))
 }
 
 /// A queue stands at `wait`, which memory does not meet now ([`Flight`]):
@@ -3151,6 +3510,16 @@ fn late_line(frames: f64) {
         waits[WHY_FENCE],
         ms[WHY_FENCE],
     );
+    {
+        let [calls, cuts, behind] = [CALLS_MADE, CALLS_CUTS, CALLS_BEHIND]
+            .map(|i| PART_CALLS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        tracing::info!(
+            "calls to the queue per frame by submissions sent ahead: {calls:.1} ({sent:.1} submissions, {cuts:.1} \
+             joined parts begin inside one, {behind:.1} of them sent in the call before them behind a barrier; \
+             VICTORY_PARTS_ONE_CALL {})",
+            if parts_in_one_call() { "on" } else { "off" },
+        );
+    }
     {
         let r: Vec<f64> = RELAY_STATS
             .iter()
@@ -3961,6 +4330,51 @@ impl Host {
         relay_wait(why, |line| line.line.is_empty() && !line.settling);
     }
 
+    /// `lists` for one call to the queue, a closed list of ours that waits
+    /// for everything before it in front of each place of `at`
+    /// ([`parts_in_one_call`]); the lists of ours join `pooled`, given back
+    /// once the submission has run, as preludes are. The lists as they were
+    /// if one could not be made.
+    fn parts_in_one(
+        &self,
+        lists: Vec<Option<ID3D12CommandList>>,
+        at: &[usize],
+        pooled: &mut Vec<Pooled>,
+    ) -> Result<Vec<Option<ID3D12CommandList>>, Vec<Option<ID3D12CommandList>>> {
+        let mut barriers = Vec::with_capacity(at.len());
+        for _ in at {
+            let Some(taken) = take_prelude(self) else {
+                return Err(lists);
+            };
+            // SAFETY: a pooled list the card is done with, its allocator reset.
+            let recorded = unsafe {
+                taken.list.Reset(&taken.allocator.0, None).and_then(|()| {
+                    place::wait_for_all(self, &taken.list);
+                    taken.list.Close()
+                })
+            };
+            let list = taken.list.cast::<ID3D12CommandList>().ok();
+            pooled.push(taken);
+            match (recorded, list) {
+                (Ok(()), Some(list)) => barriers.push(list),
+                (Err(e), _) => {
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| {
+                        tracing::warn!(
+                            error = %e,
+                            "a barrier between joined parts did not record: they go in calls of \
+                             their own"
+                        )
+                    });
+                    return Err(lists);
+                }
+                (Ok(()), None) => return Err(lists),
+            }
+        }
+        let mut barriers = barriers.into_iter();
+        Ok(with_barriers(lists, at, || barriers.next()))
+    }
+
     /// [`Host::execute`], or with `late` the first half of
     /// [`Host::execute_late`]: the lists are prepared and sent, and what is
     /// to be done once they have run comes back with the submission lock
@@ -4152,13 +4566,30 @@ impl Host {
                 .iter()
                 .filter_map(|&n| firsts.get(n).copied())
                 .collect();
+            let inside = barriers_at(lists.len(), &cuts);
+            PART_CALLS[CALLS_CUTS].fetch_add(inside.len() as u64, Ordering::Relaxed);
+            let lists = if !inside.is_empty() && parts_in_one_call() {
+                self.parts_in_one(lists, &inside, &mut pooled)
+            } else {
+                Err(lists)
+            };
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 image_fence::sending(*submitted);
-                let mut from = 0;
-                for to in cuts.into_iter().chain([lists.len()]) {
-                    self.queue.ExecuteCommandLists(&lists[from..to]);
-                    from = to;
+                match &lists {
+                    Ok(one) => {
+                        PART_CALLS[CALLS_MADE].fetch_add(1, Ordering::Relaxed);
+                        PART_CALLS[CALLS_BEHIND].fetch_add(inside.len() as u64, Ordering::Relaxed);
+                        self.queue.ExecuteCommandLists(one);
+                    }
+                    Err(lists) => {
+                        let mut from = 0;
+                        for to in cuts.into_iter().chain([lists.len()]) {
+                            PART_CALLS[CALLS_MADE].fetch_add(1, Ordering::Relaxed);
+                            self.queue.ExecuteCommandLists(&lists[from..to]);
+                            from = to;
+                        }
+                    }
                 }
                 self.queue.Signal(&self.fence, *submitted)
             };
@@ -6862,6 +7293,11 @@ fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
         // SAFETY: the destination is mapped writable memory of `len` bytes;
         // a source page that is not there fails the copy.
         if len >= 64 && crate::um::touches_card(src as usize, len) {
+            // Read back by the card where it can: the processor reads its
+            // memory at a hundredth of the bus's speed.
+            if crate::pull::read(src as usize, dst, len) {
+                return true;
+            }
             let whole = unsafe { crate::safecopy::read_wc(dst, src, len) };
             if whole {
                 crate::um::VRAM_READ.fetch_add(len as u64, Ordering::Relaxed);
@@ -7049,6 +7485,35 @@ struct Presenter {
     panel: panel::Panel,
     guide: guide::Boxes,
     framegen: Option<crate::framegen::Presentation>,
+    /// The swap chain's back buffers and flags, kept when it is resized.
+    buffers: u32,
+    flags: DXGI_SWAP_CHAIN_FLAG,
+    /// Presents that do not wait for the screen may tear ([`tearing_asked`]).
+    tearing: bool,
+}
+
+/// Whether presents are to be shown as soon as they are ready, tearing where
+/// the screen does not follow the frame rate: on unless `VICTORY_TEARING=0`.
+fn tearing_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEARING").is_none_or(|v| v != "0"))
+}
+
+/// Whether a present may be shown at once, between two refreshes.
+fn tearing_allowed(factory: &IDXGIFactory2) -> bool {
+    let Ok(factory) = factory.cast::<IDXGIFactory5>() else {
+        return false;
+    };
+    let mut allowed = windows::core::BOOL(0);
+    // SAFETY: a BOOL-sized answer for this feature.
+    let asked = unsafe {
+        factory.CheckFeatureSupport(
+            DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+            (&raw mut allowed).cast(),
+            size_of_val(&allowed) as u32,
+        )
+    };
+    asked.is_ok() && allowed.as_bool()
 }
 
 /// The frame rate, shown in the window's caption every second and logged every
@@ -7185,6 +7650,7 @@ impl Meter {
             crate::descriptor::sync_line(frames);
             write_pages::line(frames);
             late_line(frames);
+            command_memory_line();
             crate::queue::behind_line(frames);
             card_clock_line(frames, ms);
             rec::line(frames);
@@ -7607,11 +8073,11 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain.ResizeBuffers(
-                    BUFFERS,
+                    p.buffers,
                     back_width,
                     back_height,
                     format,
-                    DXGI_SWAP_CHAIN_FLAG(0),
+                    p.flags,
                 )
             };
             match resized {
@@ -7980,7 +8446,20 @@ impl Host {
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
             // The proxy paces generated frames against the display.
-            let status = p.swap_chain.Present(u32::from(generated), DXGI_PRESENT(0));
+            // Waiting for the screen holds the real rate to half its refresh
+            // rate or less (`VICTORY_FG_VSYNC=1` asks for it).
+            let interval = u32::from(generated && crate::framegen::vsync());
+            let flags = if interval == 0 && p.tearing {
+                DXGI_PRESENT_ALLOW_TEARING
+            } else {
+                DXGI_PRESENT(0)
+            };
+            let mut status = p.swap_chain.Present(interval, flags);
+            if status.is_err() && flags == DXGI_PRESENT_ALLOW_TEARING {
+                tracing::warn!(?status, frame, "a present that may tear was refused; no more of them");
+                p.tearing = false;
+                status = p.swap_chain.Present(interval, DXGI_PRESENT(0));
+            }
             if generated && let Some(fg) = &mut p.framegen {
                 if status.is_ok() {
                     fg.presented(&p.swap_chain, frame);
@@ -8046,15 +8525,63 @@ impl Host {
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 ..Default::default()
             };
-            let proxy = crate::framegen::Presentation::create(&factory, &self.queue, hwnd, &desc);
-            let (swap_chain, framegen) = match proxy {
-                Some((swap_chain, fg)) => (swap_chain, Some(fg)),
-                None => (
-                    factory
-                        .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
-                        .cast::<IDXGISwapChain3>()?,
-                    None,
-                ),
+            let may_tear = tearing_asked() && tearing_allowed(&factory);
+            // Frame generation's chain has more buffers, and its presents may
+            // tear unless they are to wait for the screen; if the proxy takes
+            // no such chain, it is asked for one that does not tear.
+            let mut proxy = None;
+            if crate::framegen::enabled() {
+                let may_tear = may_tear && !crate::framegen::vsync();
+                for tearing in [true, false] {
+                    if tearing && !may_tear {
+                        continue;
+                    }
+                    let mut asked = desc;
+                    asked.BufferCount = crate::framegen::buffers();
+                    if tearing {
+                        asked.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32;
+                    }
+                    proxy = crate::framegen::Presentation::create(&factory, &self.queue, hwnd, &asked)
+                        .map(|(chain, fg)| (chain, fg, asked.BufferCount, tearing));
+                    if proxy.is_some() {
+                        break;
+                    }
+                }
+            }
+            let (swap_chain, framegen, buffers, tearing) = match proxy {
+                Some((swap_chain, fg, buffers, tearing)) => {
+                    tracing::info!(
+                        buffers,
+                        tearing,
+                        vsync = crate::framegen::vsync(),
+                        "FidelityFX frame generation: swap chain"
+                    );
+                    (swap_chain, Some(fg), buffers, tearing)
+                }
+                None => {
+                    let create = |desc: &DXGI_SWAP_CHAIN_DESC1| {
+                        factory.CreateSwapChainForHwnd(&self.queue, hwnd, desc, None, None)
+                    };
+                    let mut asked = desc;
+                    if may_tear {
+                        asked.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32;
+                    }
+                    let (chain, tearing) = match create(&asked) {
+                        Ok(chain) => (chain, may_tear),
+                        Err(e) if may_tear => {
+                            tracing::warn!("no swap chain that may tear: {e}");
+                            (create(&desc)?, false)
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    tracing::info!(tearing, "swap chain");
+                    (chain.cast::<IDXGISwapChain3>()?, None, BUFFERS, tearing)
+                }
+            };
+            let flags = if tearing {
+                DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+            } else {
+                DXGI_SWAP_CHAIN_FLAG(0)
             };
             let copy = self.new_list()?;
             copy.close();
@@ -8074,6 +8601,9 @@ impl Host {
                 panel: panel::Panel::new(),
                 guide: guide::Boxes::default(),
                 framegen,
+                buffers,
+                flags,
+                tearing,
             })
         }
     }

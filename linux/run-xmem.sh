@@ -61,6 +61,8 @@ export VICTORY_EXE="$exe" VICTORY_GAME_DIR="Z:${gamedir//\//\\}"
 put() { [ -n "${!1+x}" ] || export "$1=$2"; }
 put VICTORY_OUTPUT "${OUT:-2560x1440}"
 put VICTORY_FULLSCREEN 0
+# Frames are shown as soon as they are ready (a screen without FreeSync may tear); 0 waits.
+put VICTORY_TEARING 1
 # SKIP_INTRO=1: Enter through the opening screens, and no logos or intro (movies in the first
 # 90 s only: the TVs in the world still play theirs).
 if [ "${SKIP_INTRO:-0}" = 1 ] && [ "$mode" = play ]; then
@@ -72,6 +74,12 @@ fi
 put VICTORY_BVH_HARDWARE 0
 if [ "${RT:-0}" = 1 ]; then put VICTORY_BVH_BUILDER 1; put VICTORY_BVH_IN_PLACE 1
 else put VICTORY_BVH_BUILDER 0; put VICTORY_BVH_IN_PLACE 0; fi
+
+# Without the title's ray tracing: rays find nothing instead of walking structures that were never
+# built, shadow rays count as blocked, and the opaque reflections' sky-light miss program is left
+# out. 0 turns either off.
+put VICTORY_BVH_MISS 1
+put VICTORY_RAYMISS_SKIP 1
 
 case "$mode" in
     shaders) args=(shaders "$gamedir/shaders.rpf") ;;

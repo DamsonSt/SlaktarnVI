@@ -2019,6 +2019,7 @@ mod tests {
     /// (1.0) on everything, the screen's estimate is a hundredth of it. With
     /// `anchor` its median is taken (1 to 2) and what it left stays; without,
     /// it is cut to `most` times the estimate.
+    #[cfg(feature = "diagnostics")] // (reads the picture back through `capture`)
     #[test]
     fn the_titles_own_light_is_kept_on_gpu() {
         let Some(host) = host() else {

@@ -112,8 +112,30 @@ fn build() -> [u8; 32] {
             }
             bytes.push(0);
         }
+        // What ray node tests answer with the structure builder off.
+        bytes.push(u8::from(victory_shader::emit::bvh_miss()));
+        bytes.push(u8::from(victory_shader::emit::shadow_rays_lit()));
+        // Textures found at the places their records carry
+        // (`VICTORY_RECORD_PLACES`): only when on, so that the translations
+        // made without it stay valid.
+        let carried = victory_shader::emit::records_carry_places();
+        if carried != 0 {
+            bytes.extend_from_slice(b"record places carried\0");
+            bytes.extend_from_slice(&carried.to_le_bytes());
+        }
+        // Buffers read by the ranges their records carry
+        // (`VICTORY_RECORD_RANGES`): likewise only when on.
+        if victory_shader::emit::records_carry_ranges() {
+            bytes.extend_from_slice(b"record ranges carried\0");
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
+        if victory_shader::emit::uniform_guest_loads() {
+            bytes.extend_from_slice(b"uniform guest scalar load handles");
+        }
+        if victory_shader::emit::cluster_guest_loads() {
+            bytes.extend_from_slice(b"paired guest global loads");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();

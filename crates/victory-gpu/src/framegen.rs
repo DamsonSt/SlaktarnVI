@@ -10,6 +10,16 @@
 //! interpolated ([`Presentation::ui_plane`]).
 //!
 //! shortcut: an RGBA8 swap chain only.
+//!
+//! Switches, for the frame rate (each default as named first):
+//! - `VICTORY_FG_VSYNC=0|1`: 1 has real and generated frames wait for the
+//!   screen, which holds the real rate to half its refresh rate or less.
+//! - `VICTORY_FG_BUFFERS=8` (2 to 8): the proxy swap chain's back buffers.
+//! - `VICTORY_FG_GROW=1|0`: the generator is made for the largest size
+//!   rendered so far and kept for smaller ones; 0: made again at every
+//!   change of the render size.
+//! - `VICTORY_FG_PAUSE=1|0`: a present without a new upscale only pauses
+//!   generation; 0: it is switched off and the queued frames waited for.
 
 use std::ffi::{CStr, c_void};
 use std::path::Path;
@@ -326,6 +336,61 @@ pub(crate) fn enabled() -> bool {
     API.get().is_some()
 }
 
+/// A switch that is on or off, read from the environment.
+fn switch(name: &str, default: bool) -> bool {
+    std::env::var(name).map_or(default, |v| match v.trim() {
+        "0" => false,
+        "1" => true,
+        _ => default,
+    })
+}
+
+/// `VICTORY_FG_VSYNC` (off): presents that generate wait for the screen.
+pub(crate) fn vsync() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch("VICTORY_FG_VSYNC", false))
+}
+
+/// `VICTORY_FG_BUFFERS` (8): the proxy swap chain's back buffers.
+pub(crate) fn buffers() -> u32 {
+    static N: OnceLock<u32> = OnceLock::new();
+    *N.get_or_init(|| parse_buffers(std::env::var("VICTORY_FG_BUFFERS").ok().as_deref()))
+}
+
+fn parse_buffers(set: Option<&str>) -> u32 {
+    set.and_then(|v| v.trim().parse().ok())
+        .filter(|n| (2..=8).contains(n))
+        .unwrap_or(8)
+}
+
+fn grows() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch("VICTORY_FG_GROW", true))
+}
+
+fn pauses() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch("VICTORY_FG_PAUSE", true))
+}
+
+/// The display size, the largest render size and the creation flags a
+/// generator is made for.
+type Key = ([u32; 2], [u32; 2], u32);
+
+/// What to make the generator for, if the one made for `made` cannot take a
+/// frame of `wanted`. With `grow`, a smaller render size is taken as it is
+/// and a larger one makes a generator that still takes the sizes before.
+fn remade(made: Option<Key>, wanted: Key, grow: bool) -> Option<Key> {
+    let Some(made) = made else {
+        return Some(wanted);
+    };
+    if !grow || made.0 != wanted.0 || made.2 != wanted.2 {
+        return (made != wanted).then_some(wanted);
+    }
+    let most = [made.1[0].max(wanted.1[0]), made.1[1].max(wanted.1[1])];
+    (most != made.1).then_some((wanted.0, most, wanted.2))
+}
+
 static ARMED: AtomicBool = AtomicBool::new(false);
 
 /// Pictures shown a second, real and generated, over the last one or two.
@@ -483,8 +548,10 @@ pub(crate) struct Presentation {
     api: &'static Api,
     proxy: Context,
     generator: Option<Box<Generator>>,
-    key: Option<([u32; 2], [u32; 2], u32)>,
+    key: Option<Key>,
     armed: bool,
+    /// Paused: switched off without waiting for the proxy's queued frames.
+    queued: bool,
     next_id: u64,
     continuous: u64,
     last_frame: u64,
@@ -563,6 +630,7 @@ impl Presentation {
                 generator: None,
                 key: None,
                 armed: false,
+                queued: false,
                 next_id: 0,
                 continuous: 0,
                 last_frame: 0,
@@ -611,20 +679,40 @@ impl Presentation {
 
     /// Off for the coming presents: waits for the proxy's queued frames.
     pub(crate) fn disable(&mut self, chain: &IDXGISwapChain3) {
-        if !self.armed {
+        if !self.armed && !self.queued {
             return;
         }
+        if self.armed {
+            self.switch_off(chain);
+        }
+        let _ = self.proxy.dispatch(&mut header(SWAPCHAIN_WAIT));
+        self.queued = false;
+        self.counted = None;
+        SHOWN.store(0, Ordering::Relaxed);
+    }
+
+    /// No generated frame for the coming present: the generator stays, and
+    /// nothing is waited for. The next prepare starts its history anew.
+    fn pause(&mut self, chain: &IDXGISwapChain3) {
+        if !pauses() {
+            self.disable(chain);
+        } else if self.armed {
+            self.switch_off(chain);
+            // (This present's frame id is used.)
+            self.next_id += 1;
+            self.queued = true;
+        }
+    }
+
+    fn switch_off(&mut self, chain: &IDXGISwapChain3) {
         if let Some(g) = &self.generator {
             let code = g.context.configure(&mut self.config(chain, false, [0; 2]));
             if code != OK {
                 tracing::warn!(code, "FidelityFX frame generation: not switched off");
             }
         }
-        let _ = self.proxy.dispatch(&mut header(SWAPCHAIN_WAIT));
         self.armed = false;
         ARMED.store(false, Ordering::Relaxed);
-        self.counted = None;
-        SHOWN.store(0, Ordering::Relaxed);
     }
 
     fn config(&self, chain: &IDXGISwapChain3, armed: bool, display: [u32; 2]) -> Configure {
@@ -669,15 +757,15 @@ impl Presentation {
                 .zip(display)
                 .all(|(r, d)| r > 0 && r <= d)
         }) else {
-            self.disable(chain);
+            self.pause(chain);
             return false;
         };
-        let key = (
+        let wanted = (
             display,
             input.frame.render,
             input.frame.flags & MOTION_DEPTH_FLAGS,
         );
-        if self.key != Some(key) {
+        if let Some(key) = remade(self.key, wanted, grows()) {
             self.renew(chain, device, key);
         }
         let Some(g) = &self.generator else {
@@ -729,7 +817,7 @@ impl Presentation {
         self.next_id += 1;
         self.continuous += u64::from(!reset);
         if self.next_id == 1 {
-            let (screen, render, _) = key;
+            let (screen, render, _) = wanted;
             tracing::info!(
                 frame,
                 ?render,
@@ -1090,6 +1178,22 @@ mod tests {
         assert_eq!(rate(40, Duration::from_millis(500)), None);
         assert_eq!(rate(80, Duration::from_secs(1)), Some(80));
         assert_eq!(rate(120, Duration::from_millis(1500)), Some(80));
+    }
+
+    #[test]
+    fn the_generator_is_kept_for_smaller_render_sizes() {
+        let key = |w, h| ([2560, 1440], [w, h], 2);
+        let made = Some(key(1706, 960));
+        assert_eq!(remade(None, key(1706, 960), true), Some(key(1706, 960)));
+        assert_eq!(remade(made, key(1706, 960), true), None);
+        assert_eq!(remade(made, key(1280, 720), true), None);
+        assert_eq!(remade(made, key(1920, 900), true), Some(key(1920, 960)));
+        assert_eq!(remade(made, key(1280, 720), false), Some(key(1280, 720)));
+        let other = ([3840, 2160], [1280, 720], 2);
+        assert_eq!(remade(made, other, true), Some(other));
+        assert_eq!(parse_buffers(None), 8);
+        assert_eq!(parse_buffers(Some("3")), 3);
+        assert_eq!(parse_buffers(Some("12")), 8);
     }
 
     #[test]

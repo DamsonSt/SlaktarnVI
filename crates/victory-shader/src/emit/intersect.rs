@@ -41,6 +41,77 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The tests' way to translate as with the node test missing every node
+    /// ([`bvh_miss`]), which is off in tests so they run the full test.
+    pub(in crate::emit) static TEST_MISS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// Whether the program being translated traces shadow rays
+    /// ([`occlusion_program`]); set for each container before it is lowered.
+    pub(in crate::emit) static OCCLUSION: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Notes whether `container` is a program of the title's shadow rays
+/// ([`OCCLUSION`]), before it is translated.
+pub(in crate::emit) fn note_program(container: &[u8]) {
+    OCCLUSION.set(occlusion_program(container));
+}
+
+/// Whether a program's rays are shadow rays (`CS_RaytraceShadows_*`). Such a
+/// program marks a ray occluded only when its walk ends on a triangle, so
+/// with [`bvh_miss`] every ray it traces would count as unshadowed: in shade,
+/// a grid of white dots. `VICTORY_SHADOW_RAYS_LIT=1`: its rays miss too.
+pub(in crate::emit) fn occlusion_program(container: &[u8]) -> bool {
+    const NAME: &[u8] = b"CS_RaytraceShadows";
+    !shadow_rays_lit() && container.windows(NAME.len()).any(|w| w == NAME)
+}
+
+/// `VICTORY_SHADOW_RAYS_LIT=1`. Part of the translation: the shader cache
+/// keys on it.
+pub(in crate::emit) fn shadow_rays_lit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADOW_RAYS_LIT").is_some_and(|v| v == "1"))
+}
+
+/// Whether the node test misses every node and reads nothing: on unless
+/// `VICTORY_BVH_MISS=0`, and never with the title's structure builder on
+/// (`VICTORY_BVH_BUILDER=1`: then the structures are real). With the builder
+/// off the structures are never built, and a walk of what lies in their
+/// memory gives garbage. After tyr0nsur/Darner (from rorodev6's
+/// victory-nvidia-megafork, GPL-3.0-or-later).
+/// Part of the translation: the shader cache keys on it.
+pub(in crate::emit) fn bvh_miss() -> bool {
+    #[cfg(test)]
+    {
+        TEST_MISS.get()
+    }
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var_os("VICTORY_BVH_MISS").is_none_or(|v| v != "0")
+                && std::env::var_os("VICTORY_BVH_BUILDER").is_none_or(|v| v != "1")
+        })
+    }
+}
+
+/// The pointer a box of a shadow program gives as its one child while every
+/// node is missed ([`OCCLUSION`]): a triangle (kind 0) one node past the
+/// structure's start, and not 0, which the title's walk takes for "no hit".
+pub(in crate::emit) const OCCLUDER: u32 = 8;
+
+/// Where along the ray the stand-in triangle is hit: just short of the ray's
+/// end, and never at infinity.
+pub(in crate::emit) const OCCLUDER_AT: f32 = 0.996;
+
+/// What a missed triangle returns: an infinite distance numerator.
+pub(in crate::emit) const TRIANGLE_MISS: [f32; 4] = [f32::INFINITY, 1.0, 0.0, 0.0];
+
 /// Where the instruction's node is.
 #[derive(Clone, Copy)]
 enum NodeAt {
@@ -154,6 +225,43 @@ impl<'a> Lower<'a> {
             inverse: [f[7], f[8], f[9]],
         };
         let c = self.cur;
+        if bvh_miss() {
+            // No structures: a box enters no child, a triangle is missed.
+            // Nothing is read, and nothing is asked of the directory of title
+            // memory.
+            let (k4, k6, k7) = (self.s.m.i32(4), self.s.m.i32(6), self.s.m.i32(7));
+            let pair = self.s.m.bin(c, Bin::And, pointer, k6);
+            let is_box = self.s.m.cmp(c, pred::EQ, pair, k4);
+            let none = self.s.m.i32(bvh::NONE);
+            let (boxes, leaf) = if OCCLUSION.get() {
+                // Shadow rays: occluded. A box enters one child, a triangle
+                // that every triangle test hits just short of the ray's end;
+                // other kinds of node are missed.
+                let kind = self.s.m.bin(c, Bin::And, pointer, k7);
+                let is_triangle = self.s.m.cmp(c, pred::IULT, kind, k4);
+                let at = self.s.m.f32(OCCLUDER_AT.to_bits());
+                let t = self.s.m.bin(c, Bin::Mul, ray.extent, at);
+                let far = self.s.m.f32(1e38f32.to_bits());
+                let near = self.s.m.cmp(c, pred::OLT, t, far);
+                let t = self.s.m.select(c, near, t, far);
+                let t = self.as_int(t);
+                let hit = [1.0f32, 0.25, 0.25].map(|f| self.s.m.i32(f.to_bits()));
+                let triangle = [t, hit[0], hit[1], hit[2]];
+                let leaf: [V; 4] = std::array::from_fn(|k| {
+                    let miss = self.s.m.i32(TRIANGLE_MISS[k].to_bits());
+                    self.s.m.select(c, is_triangle, triangle[k], miss)
+                });
+                let child = self.s.m.i32(OCCLUDER);
+                ([child, none, none, none], leaf)
+            } else {
+                ([none; 4], TRIANGLE_MISS.map(|f| self.s.m.i32(f.to_bits())))
+            };
+            for k in 0..4 {
+                let r = self.s.m.select(c, is_box, boxes[k], leaf[k]);
+                self.write(inst, Reg::V(dst + k as u8), r, guard);
+            }
+            return Ok(());
+        }
         let test = match nodes {
             BvhNodes::Resource => {
                 let src = self
