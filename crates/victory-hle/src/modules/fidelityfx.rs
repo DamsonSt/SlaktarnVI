@@ -32,6 +32,8 @@ use windows::core::Interface;
 
 use crate::{HleModule, hle_export};
 
+mod lite;
+
 /// The PC build's upscaler, which has the five functions itself.
 const DLL: &str = "amd_fidelityfx_upscaler_dx12.dll";
 
@@ -288,7 +290,16 @@ fn load(dir: &Path) -> Result<(Host, String), String> {
     let device = victory_gpu::external::host_device().ok_or("there is no host GPU")?;
     // SAFETY: the SDK's ffxQuery export, with its declared signature.
     let query = unsafe { std::mem::transmute::<*const c_void, Call>(find(c"ffxQuery")?) };
-    let wanted = wanted_version();
+    let mut wanted = wanted_version();
+    if lite::wanted() {
+        match lite::offer(module) {
+            Ok(()) => {
+                tracing::info!("FidelityFX: FSR 4 is asked for with its Lite model");
+                wanted = "4".into();
+            }
+            Err(why) => tracing::warn!(why, "FidelityFX: FSR 4 Lite is not offered"),
+        }
+    }
     let (provider_id, version, wanted) = select_version(query, &device, &wanted)?;
     // SAFETY: the API's exports, with its signatures.
     let host = unsafe {

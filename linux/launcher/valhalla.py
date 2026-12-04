@@ -490,7 +490,10 @@ SHADOWS: dict[str, tuple[str, dict[str, str]]] = {
                           "GRASS_SHADOWS": "0", "SHADOW_EXTRAS": "0"}),
 }
 CARD_READS = {"auto": "Automatic", "1": "By the card", "0": "By the processor"}
-# Experimental speed switches, off unless chosen: the setting, its VICTORY_ names, its title and text.
+# The shaders of the heat haze and of a decal memory tidy-up, as VICTORY_SKIP_PIPELINES names them.
+SKIPPED_EFFECTS = "02384a60fda6f2d0,731a39171b568298"
+# Experimental speed switches, off unless chosen: the setting, its VICTORY_ names (set to 1, or to the
+# value after "="), its title and text.
 EXPERIMENTS: tuple[tuple[str, tuple[str, ...], str, str], ...] = (
     ("late_fence", ("LATE_FENCE",), "Late fence submission",
      "Sends work behind another queue's fence instead of having the processor wait for it. Helped some worst frames."),
@@ -504,6 +507,11 @@ EXPERIMENTS: tuple[tuple[str, tuple[str, ...], str, str], ...] = (
      "Cheaper memory reads in shaders where it is proven safe. Prepare the shaders again after a change."),
     ("heap_span_index", ("HEAP_SPAN_INDEX",), "Buffer bounds index",
      "Keeps buffer bounds up to date as they change instead of working them all out again."),
+    ("low_memory_off", ("LOW_MEMORY=0",), "Copy low memory",
+     "Reaches the title's memory below 4 GB through copies, not in place. Faster on one RX 6700 XT; not "
+     "measured on other cards."),
+    ("skip_effects", (f"SKIP_PIPELINES={SKIPPED_EFFECTS}",), "Leave out heat haze",
+     "Skips the heat haze and a tidy-up of decal memory. A little faster; decals may suffer in long play."),
 )
 
 
@@ -516,6 +524,7 @@ class Settings:
     upscaler: str = "game"  # "game": the title's own; "fsr": AMD FSR on the host
     fsr_quality: str = "Quality"
     fsr4: bool = True  # FSR 4 (machine learning, RDNA 4) in place of FSR 3.1
+    fsr4_lite: bool = False  # FSR 4's smaller model on a card that does not run FSR 4
     frame_generation: bool = False
     fg_vsync: bool = False  # frame generation waits for the screen
     frame_cap: str = "60 fps"
@@ -532,6 +541,8 @@ class Settings:
     record_lookups: bool = False
     grouped_loads: bool = False
     heap_span_index: bool = False
+    low_memory_off: bool = False
+    skip_effects: bool = False
     ui_4k: bool = True  # the HUD and menus at their 4K size when the output is smaller
     ambient: float = 0.8
     ray_tracing: bool = False  # experimental, about a third slower
@@ -679,6 +690,18 @@ def can_fsr4(cards: str = "/sys/class/drm") -> bool:
     return not found
 
 
+def fsr4_lite(s: Settings) -> bool:
+    """Whether FSR 4's Lite model is asked for: by choice, and not on a card that runs FSR 4."""
+    return s.fsr4_lite and not can_fsr4()
+
+
+def fsr_name(s: Settings) -> str:
+    """The host upscaler the settings ask for."""
+    if fsr4_lite(s):
+        return "FSR 4 Lite"
+    return f"FSR {'4' if s.fsr4 and can_fsr4() else '3.1'}"
+
+
 def launch_env(s: Settings) -> dict[str, str]:
     """The settings as run-xmem.sh's environment."""
     env: dict[str, str] = {
@@ -715,7 +738,9 @@ def launch_env(s: Settings) -> dict[str, str]:
         env["VICTORY_CARD_PULL"] = s.card_reads
     for name, switches, _, _ in EXPERIMENTS:
         if getattr(s, name):
-            env.update({f"VICTORY_{k}": "1" for k in switches})
+            for switch in switches:
+                key, _, value = switch.partition("=")
+                env[f"VICTORY_{key}"] = value or "1"
     # The interface on a plane of its own, laid out for 4K: below it the HUD and menus came out 1.5 to 2
     # times too large (issue 41 of SlaktarnVI). With frame generation also at 4K: what lies on the plane
     # is not interpolated with the world, so the HUD stands still.
@@ -745,6 +770,9 @@ def launch_env(s: Settings) -> dict[str, str]:
         # (a black world under the interface: issue 7 of the public repository).
         fsr4 = s.fsr4 and can_fsr4()
         env["VICTORY_FSR_VERSION"] = "4" if fsr4 else "3"
+        if fsr4_lite(s):
+            env["VICTORY_FSR_VERSION"] = "4"
+            env["VICTORY_FSR4_MODEL"] = "lite"
         if fsr4:
             env["FSR4_UPGRADE"] = "1"
             env["PROTON_FSR4_UPGRADE"] = "1"
@@ -1394,6 +1422,9 @@ def run_window() -> int:
             for key, _, title, text in EXPERIMENTS:
                 self.experiments[key] = Toggle()
                 rows.add(title, text, self.experiments[key])
+            self.fsr4_lite = Toggle()
+            rows.add("FSR 4 Lite", "FSR 4's smaller model on cards that do not run FSR 4, such as RDNA 2. Needs the FSR "
+                     "upscaler. Costs more than FSR 3.1; if the world turns black, turn it off.", self.fsr4_lite)
             rows = group(v, "While playing")
             self.stats_overlay = Toggle()
             rows.add("Stats overlay", "Rendered FPS (not including generated frames) and the frame's parts. "
@@ -1578,7 +1609,7 @@ def run_window() -> int:
 
         # Settings <-> widgets.
         def toggles(self) -> list:
-            return [self.fullscreen, self.ui_4k, self.fsr4, self.frame_generation, self.reflections_hold, self.ray_tracing,
+            return [self.fullscreen, self.ui_4k, self.fsr4, self.fsr4_lite, self.frame_generation, self.reflections_hold, self.ray_tracing,
                     self.rt_off_shadows, self.sky_miss_skip, self.fg_vsync, self.tearing, *self.experiments.values(),
                     self.stats_overlay, self.skip_intro, self.hw_log,
                     self.keyboard_mouse, self.mouse_invert_y, self.music]
@@ -1612,6 +1643,7 @@ def run_window() -> int:
             self.upscaler.setCurrentIndex(max(0, self.upscaler.findData(s.upscaler)))
             self.fsr_quality.setCurrentIndex(max(0, self.fsr_quality.findData(s.fsr_quality)))
             self.fsr4.setChecked(s.fsr4)
+            self.fsr4_lite.setChecked(s.fsr4_lite)
             self.frame_generation.setChecked(s.frame_generation)
             self.fg_vsync.setChecked(s.fg_vsync)
             self.stats_overlay.setChecked(s.stats_overlay)
@@ -1652,6 +1684,7 @@ def run_window() -> int:
             s.upscaler = self.upscaler.currentData()
             s.fsr_quality = self.fsr_quality.currentData()
             s.fsr4 = self.fsr4.isChecked()
+            s.fsr4_lite = self.fsr4_lite.isChecked()
             s.frame_generation = self.frame_generation.isChecked()
             s.fg_vsync = self.fg_vsync.isChecked()
             s.stats_overlay = self.stats_overlay.isChecked()
@@ -1671,7 +1704,7 @@ def run_window() -> int:
         def refresh(self) -> None:
             s = self.s
             fsr = self.upscaler.currentData() == "fsr" and fsr_there()
-            for w in (self.fsr_quality, self.fsr4, self.frame_generation, self.fg_vsync):
+            for w in (self.fsr_quality, self.fsr4, self.fsr4_lite, self.frame_generation, self.fg_vsync):
                 w.setEnabled(fsr)
             self.ambient_label.setText(f"{self.ambient.value() / 100:.2f}")
             for bar, value in ((self.mouse_sens, self.mouse_sens_label), (self.mouse_sens_y, self.mouse_sens_y_label),
@@ -1685,7 +1718,7 @@ def run_window() -> int:
             self.music_file_label.setText(Path(s.music_file).name if s.music_file else "None chosen")
             self.music_start_label.setText(clock(self.music_start.value()))
             self.music_volume_label.setText(f"{self.music_volume.value()}%")
-            up = f"FSR {'4' if s.fsr4 and can_fsr4() else '3.1'} {s.fsr_quality}" if s.upscaler == "fsr" else "GAME UPSCALER"
+            up = f"{fsr_name(s)} {s.fsr_quality}" if s.upscaler == "fsr" else "GAME UPSCALER"
             chips = [s.resolution, up.upper(),
                      "FRAME GENERATION" if s.upscaler == "fsr" and s.frame_generation else "NO FRAME GENERATION",
                      "SERIES X", s.frame_cap.upper()]
@@ -1867,7 +1900,7 @@ def run_window() -> int:
             else:
                 s = self.s
                 parts = [s.resolution,
-                         (f"FSR {'4' if s.fsr4 and can_fsr4() else '3.1'} {s.fsr_quality}" if s.upscaler == "fsr" else "Game upscaler"),
+                         (f"{fsr_name(s)} {s.fsr_quality}" if s.upscaler == "fsr" else "Game upscaler"),
                          ("Frame generation" if s.upscaler == "fsr" and s.frame_generation else None),
                          "Series X", s.frame_cap]
                 if getattr(self, "last_session_text", None) is None:
@@ -2355,6 +2388,12 @@ def selftest() -> int:
     can_fsr4 = lambda: False
     older = launch_env(Settings(upscaler="fsr", fsr4=True))
     assert older["VICTORY_FSR_VERSION"] == "3" and "PROTON_FSR4_UPGRADE" not in older, older
+    lite = launch_env(Settings(upscaler="fsr", fsr4_lite=True))
+    assert lite["VICTORY_FSR_VERSION"] == "4" and lite["VICTORY_FSR4_MODEL"] == "lite" and "PROTON_FSR4_UPGRADE" not in lite, lite
+    assert "VICTORY_FSR4_MODEL" not in older, older
+    assert not {"VICTORY_LOW_MEMORY", "VICTORY_SKIP_PIPELINES"} & set(older), older
+    two = launch_env(Settings(low_memory_off=True, skip_effects=True))
+    assert two["VICTORY_LOW_MEMORY"] == "0" and two["VICTORY_SKIP_PIPELINES"] == SKIPPED_EFFECTS, two
     can_fsr4 = lambda: True
     assert "VICTORY_FSR_VERSION" not in launch_env(Settings(upscaler="game"))
     assert s70["VICTORY_FRAME_INTERVAL_MS"] == "16.667", s70
