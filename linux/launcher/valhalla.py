@@ -438,6 +438,8 @@ FSR_QUALITY = [
     ("Quality", 0.6667),
     ("Balanced", 0.5882),
     ("Performance", 0.5),
+    ("Performance+", 0.45),
+    ("Performance++", 0.375),
     ("Ultra Performance", 0.3333),
 ]
 # Name, frame interval the title is paced at (ms): whole vblanks of 60 Hz, as
@@ -1357,8 +1359,8 @@ def run_window() -> int:
             rows.add("Upscaler", "AMD FSR on the PC, or the game's own upscaling.", self.upscaler)
             self.fsr_quality = QComboBox()
             for name, scale in FSR_QUALITY:
-                self.fsr_quality.addItem(f"{name} ({scale * 100:.0f}%)", name)
-            rows.add("FSR quality", "The share of the output the game renders before upscaling. Ultra Performance gives a third at 3840x2160, 38% at 2560x1440 and 50% below that.", self.fsr_quality)
+                self.fsr_quality.addItem(f"{name} ({round(scale * 100, 1):g}%)", name)
+            rows.add("FSR quality", "The share of the output's width and height the game renders before upscaling. Lower is faster where the graphics card is the limit, and softer.", self.fsr_quality)
             self.fsr4 = Toggle()
             rows.add("FSR 4", "Machine-learning upscaling on Radeon RX 9000 cards; on others FSR 3.1 is used by itself.", self.fsr4)
             self.frame_generation = Toggle()
@@ -2391,6 +2393,9 @@ def selftest() -> int:
     lite = launch_env(Settings(upscaler="fsr", fsr4_lite=True))
     assert lite["VICTORY_FSR_VERSION"] == "4" and lite["VICTORY_FSR4_MODEL"] == "lite" and "PROTON_FSR4_UPGRADE" not in lite, lite
     assert "VICTORY_FSR4_MODEL" not in older, older
+    for name, scale in FSR_QUALITY:
+        got = launch_env(Settings(upscaler="fsr", fsr_quality=name))["VICTORY_FFX_SCALE"]
+        assert float(got) == scale and 0.333 <= scale <= 1.0, (name, got)
     assert not {"VICTORY_LOW_MEMORY", "VICTORY_SKIP_PIPELINES"} & set(older), older
     two = launch_env(Settings(low_memory_off=True, skip_effects=True))
     assert two["VICTORY_LOW_MEMORY"] == "0" and two["VICTORY_SKIP_PIPELINES"] == SKIPPED_EFFECTS, two

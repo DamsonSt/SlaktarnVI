@@ -32,7 +32,7 @@
 //!   `VICTORY_RENDER_SCALE` replaces that constant (Series X; run res-4 at
 //!   1.0). FidelityFX's (+0x28ef680, Series S) multiplies by 1.0 on Series X,
 //!   2/3 on Series S; `VICTORY_FFX_SCALE` points its two loads at a constant
-//!   in its padding (as pull request #53 did). That one is not safe: at 0.5
+//!   in its padding (as pull request #53 did). With the console's DLL it is not safe: at 0.5
 //!   on Series S (run res-6) FidelityFX's jitter phase count came back 0 and
 //!   the title divided by it (+0x28f03e8) 49 s in.
 //! - **Upscaler.** `VICTORY_UPSCALER=<kind>` makes the picker return
@@ -98,15 +98,60 @@ pub(crate) fn parse_render_scale(spec: &str) -> Option<f32> {
         .filter(|s| (0.5..=1.0).contains(s))
 }
 
-/// `VICTORY_FFX_SCALE=<s>`, 0.5 to 1.0: FidelityFX's render scale (Series
-/// S). Crashed at 0.5 (run res-6); see the module's notes.
+/// FidelityFX's smallest render scale with the host's upscaler.
+const FFX_MIN: f32 = 1.0 / 3.0;
+/// Its smallest without it: the console's DLL then runs.
+const FFX_MIN_CONSOLE: f32 = 0.5;
+/// What is used for something that is no scale, and for one too low for the
+/// console's DLL: the title's own on Series S. (Not 0.5, which crashed there
+/// once, run res-6.)
+const FFX_DEFAULT: f32 = 2.0 / 3.0;
+
+/// The scale used for `VICTORY_FFX_SCALE=spec` with (`host`) or without the
+/// host's upscaler, always one; and, if it is not the one asked for, why.
+/// (Without a scale the title would render FidelityFX at the full output size
+/// on Series X, the opposite of a low one.)
+///
+/// A third written short (0.333, 0.3333) is the third: 3840x2160 then gives
+/// 1280x720, not 1279x719.
+fn ffx_scale(spec: &str, host: bool) -> (f32, Option<&'static str>) {
+    let Some(asked) = spec
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|s| s.is_finite() && *s > 0.0)
+    else {
+        return (FFX_DEFAULT, Some("not a scale above 0"));
+    };
+    let asked = if (asked - 1.0 / 3.0).abs() < 0.0005 {
+        1.0 / 3.0
+    } else {
+        asked
+    };
+    if asked > 1.0 {
+        (1.0, Some("above 1"))
+    } else if !host && asked < FFX_MIN_CONSOLE {
+        (
+            FFX_DEFAULT,
+            Some("below 0.5 without the host's upscaler (VICTORY_FIDELITYFX_DIR)"),
+        )
+    } else if asked < FFX_MIN {
+        (FFX_MIN, Some("below a third"))
+    } else {
+        (asked, None)
+    }
+}
+
+/// `VICTORY_FFX_SCALE=<s>`: FidelityFX's render scale, [`ffx_scale`]'s rules;
+/// what is used instead of another value is said. `None` if unset.
 pub(crate) fn asked_ffx_scale() -> Option<f32> {
     let spec = std::env::var("VICTORY_FFX_SCALE").ok()?;
-    let scale = parse_render_scale(&spec);
-    if scale.is_none() {
-        eprintln!("VIctory: VICTORY_FFX_SCALE={spec}: expected 0.5 to 1.0");
+    let host = std::env::var_os("VICTORY_FIDELITYFX_DIR").is_some_and(|d| !d.is_empty());
+    let (scale, instead) = ffx_scale(&spec, host);
+    if let Some(why) = instead {
+        eprintln!("VIctory: VICTORY_FFX_SCALE={spec}: {why}; {scale} is used");
     }
-    scale
+    Some(scale)
 }
 
 /// `VICTORY_UPSCALER=<kind>`: 6 (the title's own) or 7 (FidelityFX).
@@ -664,6 +709,24 @@ mod tests {
         // 1440p scene, 4K interface: 2 x 14.06 MiB + 2 x 31.69 MiB + 16 MiB -> 112 MiB.
         assert_eq!(pool_size((2560, 1440), (3840, 2160)), 112 << 20);
         assert_eq!(pool_size((1280, 720), (1280, 720)), 64 << 20);
+    }
+
+    #[test]
+    fn the_launchers_scales_are_taken() {
+        for spec in ["1", "0.6667", "0.5882", "0.5", "0.45", "0.375"] {
+            assert_eq!(
+                ffx_scale(spec, true),
+                (spec.parse().unwrap(), None),
+                "{spec}"
+            );
+        }
+        assert_eq!(ffx_scale("0.3333", true), (1.0 / 3.0, None));
+        assert_eq!(ffx_scale("0.1", true).0, FFX_MIN);
+        assert_eq!(ffx_scale("2", true).0, 1.0);
+        assert_eq!(ffx_scale("half", true).0, FFX_DEFAULT);
+        // Without the host's upscaler nothing below 0.5.
+        assert_eq!(ffx_scale("0.5", false), (0.5, None));
+        assert_eq!(ffx_scale("0.3333", false).0, FFX_DEFAULT);
     }
 
     #[test]

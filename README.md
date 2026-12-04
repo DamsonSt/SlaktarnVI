@@ -396,7 +396,9 @@ On cards under 9 GB every preset is 1080p; the 4K ones on cards under 15 GB, or 
 | **Quality** | 67% | 1706x960 | 2560x1440 |
 | Balanced | 59% | 1505x847 | 2258x1270 |
 | Performance | 50% | 1280x720 | 1920x1080 |
-| Ultra Performance | 33% at 4K, 37.5% at 1440p, else 50% | 960x540 | 1280x720 |
+| Performance+ | 45% | 1152x648 | 1728x972 |
+| Performance++ | 37.5% | 960x540 | 1440x810 |
+| Ultra Performance | 33% | 853x480 | 1280x720 |
 
 > [!TIP]
 > A lower mode helps only where the **graphics card** is the limit. By hand: `VICTORY_FSR_VERSION=4` or `3`.
