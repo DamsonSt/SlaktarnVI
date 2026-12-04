@@ -1456,6 +1456,16 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         words[32] = 1;
     }
     let l = &list.list;
+    #[cfg(feature = "diagnostics")]
+    let _port = crate::host::rtstamps::port(
+        || l,
+        match role {
+            Role::Radiance => "port: stand-in light, radiance",
+            Role::Miss => "port: stand-in light, reflection miss",
+            Role::Air => "port: stand-in light, air",
+            _ => "port: stand-in light, other",
+        },
+    );
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
     // these views need; buffers the list keeps.

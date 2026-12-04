@@ -4303,7 +4303,11 @@ impl State {
         let stamp = crate::host::rtstamps::before(&list.list);
         // SAFETY: an open list with everything set.
         #[cfg(feature = "diagnostics")]
-        let _sample = crate::host::rtstamps::sample(|| &list.list, "game: compute");
+        let _sample = crate::host::rtstamps::sample(
+            || &list.list,
+            "game: compute",
+            Some((p.pso.as_raw() as usize, p.name.as_str())),
+        );
         #[cfg(feature = "diagnostics")]
         self.tiled(list, p, true, false, None);
         unsafe { list.list.Dispatch(x, y, z) };
@@ -5072,7 +5076,12 @@ impl State {
                     }
                     // SAFETY: an open list with everything set.
                     #[cfg(feature = "diagnostics")]
-                    let _sample = crate::host::rtstamps::sample(|| &list.list, "game: mesh");
+                    let _sample = crate::host::rtstamps::sample(
+                        || &list.list,
+                        "game: mesh",
+                        crate::pipeline::host_pipeline(self.pipeline as This)
+                            .map(|p| (p.pso.as_raw() as usize, p.name.as_str())),
+                    );
                     #[cfg(feature = "diagnostics")]
                     if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
                         self.tiled(list, p, false, false, None);
@@ -5293,7 +5302,12 @@ impl State {
             self.follow(list, false, "before");
             // SAFETY: an open list with everything set.
             #[cfg(feature = "diagnostics")]
-            let _sample = crate::host::rtstamps::sample(|| &list.list, "game: draw");
+            let _sample = crate::host::rtstamps::sample(
+                || &list.list,
+                "game: draw",
+                crate::pipeline::host_pipeline(self.pipeline as This)
+                    .map(|p| (p.pso.as_raw() as usize, p.name.as_str())),
+            );
             #[cfg(feature = "diagnostics")]
             if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
                 self.tiled(list, p, false, false, None);
@@ -5399,7 +5413,12 @@ impl State {
             self.follow(list, false, "before");
             // SAFETY: an open list with everything set.
             #[cfg(feature = "diagnostics")]
-            let _sample = crate::host::rtstamps::sample(|| &list.list, "game: draw");
+            let _sample = crate::host::rtstamps::sample(
+                || &list.list,
+                "game: draw",
+                crate::pipeline::host_pipeline(self.pipeline as This)
+                    .map(|p| (p.pso.as_raw() as usize, p.name.as_str())),
+            );
             #[cfg(feature = "diagnostics")]
             if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
                 self.tiled(list, p, false, true, None);
@@ -5759,6 +5778,7 @@ impl State {
             } else {
                 "game: draw"
             },
+            Some((p.pso.as_raw() as usize, p.name.as_str())),
         );
         #[cfg(feature = "diagnostics")]
         self.tiled(

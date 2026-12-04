@@ -11,6 +11,15 @@
 //! at the same time is in it; a dispatch that overlaps the one ahead of it is
 //! counted from the end of that one. Sums of many dispatches are the card's
 //! time on them to within that.
+//!
+//! `VICTORY_PASS_TIMES=1` times the frame's work instead: every step of ours
+//! that has a scope ([`port`]), and one in [`EVERY`] of the title's draws and
+//! dispatches, picked at random and counted [`EVERY`] times ([`sample`]).
+//! They are summed by group and by pipeline. A pass run once a frame is picked
+//! seldom: add the lines of a minute or more together
+//! (`linux/pass-times.py`). Draws overlap on the card, so a single draw's pair
+//! says only roughly what it cost. Not with `VICTORY_RT_STAMPS`, whose pairs
+//! would lie inside these.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -22,6 +31,13 @@ use super::Host;
 
 /// Pairs of stamps in the ring: they are read long before they come round.
 const PAIRS: usize = 1 << 17;
+
+/// One in this many of the title's draws and dispatches is timed.
+const EVERY: u64 = 32;
+/// The pipelines named in a report: of dispatches alone, and of everything
+/// with [`pass_times`] (more, so that adding reports up misses little).
+const TOP: usize = 12;
+const TOP_PASSES: usize = 40;
 
 /// What kind of dispatch a pair is of.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -68,6 +84,8 @@ struct Pending {
     pso: usize,
     frame: u64,
     weight: u64,
+    /// What it is summed under besides its pipeline: a scope's label.
+    group: Option<&'static str>,
 }
 
 #[derive(Default)]
@@ -78,6 +96,8 @@ struct Sums {
     kinds: HashMap<Kind, (u64, u64)>,
     /// By pipeline: its kind, dispatches, ticks.
     pipelines: HashMap<usize, (Kind, u64, u64)>,
+    /// By group: pairs counted, ticks.
+    groups: HashMap<&'static str, (u64, u64)>,
     /// Pairs never written (their list did not run).
     lost: u64,
 }
@@ -87,6 +107,11 @@ static SUMS: Mutex<Option<Sums>> = Mutex::new(None);
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_RT_STAMPS").is_some_and(|v| v == "1"))
+}
+
+fn pass_times() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PASS_TIMES").is_some_and(|v| v == "1"))
 }
 
 fn ring() -> Option<&'static Ring> {
@@ -146,23 +171,39 @@ fn start(list: &ID3D12GraphicsCommandList) -> Option<usize> {
     Some(pair)
 }
 
+struct Timed<'a> {
+    list: &'a ID3D12GraphicsCommandList,
+    pair: usize,
+    label: &'static str,
+    /// The pipeline (its state object's address) and its name, if the pair is
+    /// of one; else it is summed under the label alone.
+    pipeline: Option<(usize, &'a str)>,
+    weight: u64,
+}
+
 pub(crate) struct Scope<'a>(
-    Option<(&'a ID3D12GraphicsCommandList, usize, &'static str, u64)>,
+    Option<Timed<'a>>,
     #[allow(dead_code)] Option<super::tiles::Scope>,
 );
 
 impl Drop for Scope<'_> {
     fn drop(&mut self) {
-        if let Some((list, pair, label, weight)) = self.0 {
-            after_weighted(
-                list,
-                Some(pair),
-                Kind::Other,
-                label.as_ptr() as usize,
-                label,
-                weight,
-            );
-        }
+        let Some(t) = &self.0 else {
+            return;
+        };
+        let (key, name) = match t.pipeline {
+            Some((pso, name)) => (pso, format!("{} {name}", t.label)),
+            None => (t.label.as_ptr() as usize, t.label.to_owned()),
+        };
+        after_weighted(
+            t.list,
+            Some(t.pair),
+            Kind::Other,
+            key,
+            &name,
+            t.weight,
+            Some(t.label),
+        );
     }
 }
 
@@ -171,35 +212,57 @@ pub(crate) fn port<'a>(
     label: &'static str,
 ) -> Option<Scope<'a>> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let timed =
-        *ON.get_or_init(|| std::env::var_os("VICTORY_PORT_TIMES").is_some_and(|v| v == "1"));
+    let timed = *ON.get_or_init(|| {
+        pass_times() || std::env::var_os("VICTORY_PORT_TIMES").is_some_and(|v| v == "1")
+    });
     if !timed && !super::tiles::open() {
         return None;
     }
     let list = get();
     let tile = super::tiles::scope(list, label);
     let pair = if timed { start(list) } else { None };
-    (pair.is_some() || tile.is_some())
-        .then(|| Scope(pair.map(|pair| (list, pair, label, 1)), tile))
+    (pair.is_some() || tile.is_some()).then(|| {
+        let timed = pair.map(|pair| Timed {
+            list,
+            pair,
+            label,
+            pipeline: None,
+            weight: 1,
+        });
+        Scope(timed, tile)
+    })
 }
 
+/// A pair around one of the title's draws or dispatches, if it is picked.
 pub(crate) fn sample<'a>(
     get: impl FnOnce() -> &'a ID3D12GraphicsCommandList,
     label: &'static str,
+    pipeline: Option<(usize, &'a str)>,
 ) -> Option<Scope<'a>> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_PASS_SAMPLE").is_some_and(|v| v == "1")) {
+    if !*ON.get_or_init(|| {
+        pass_times() || std::env::var_os("VICTORY_PASS_SAMPLE").is_some_and(|v| v == "1")
+    }) {
         return None;
     }
     let mut x = SEQ.fetch_add(1, Relaxed);
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
-    if x >> 59 != 0 {
+    if (x >> 32) % EVERY != 0 {
         return None;
     }
     let list = get();
-    start(list).map(|pair| Scope(Some((list, pair, label, 32)), None))
+    start(list).map(|pair| {
+        let timed = Timed {
+            list,
+            pair,
+            label,
+            pipeline,
+            weight: EVERY,
+        };
+        Scope(Some(timed), None)
+    })
 }
 
 /// The second stamp of the dispatch just recorded, and its pair read back.
@@ -210,7 +273,7 @@ pub(crate) fn after(
     pso: usize,
     name: &str,
 ) {
-    after_weighted(list, pair, kind, pso, name, 1);
+    after_weighted(list, pair, kind, pso, name, 1, None);
 }
 
 fn after_weighted(
@@ -220,6 +283,7 @@ fn after_weighted(
     pso: usize,
     name: &str,
     weight: u64,
+    group: Option<&'static str>,
 ) {
     let (Some(pair), Some(ring)) = (pair, RING.get().and_then(Option::as_ref)) else {
         return;
@@ -248,6 +312,7 @@ fn after_weighted(
         kind,
         pso,
         frame: crate::frame::current(),
+        group,
     });
     if sums.pending.len() % 4096 == 0 {
         read(ring, sums, crate::frame::current());
@@ -284,6 +349,10 @@ fn read(ring: &Ring, sums: &mut Sums, now: u64) {
         let took = end.saturating_sub(start).saturating_mul(p.weight);
         let k = sums.kinds.entry(p.kind).or_default();
         *k = (k.0 + p.weight, k.1 + took);
+        if let Some(group) = p.group {
+            let g = sums.groups.entry(group).or_default();
+            *g = (g.0 + p.weight, g.1 + took);
+        }
         let e = sums.pipelines.entry(p.pso).or_insert((p.kind, 0, 0));
         *e = (e.0, e.1 + p.weight, e.2 + took);
     }
@@ -300,27 +369,45 @@ pub(crate) fn line(frames: f64) {
     };
     read(ring, sums, crate::frame::current());
     let ms = |ticks: u64| ticks as f64 / ring.ticks_per_ms / frames;
-    let mut kinds: Vec<String> = [Kind::Builder, Kind::Walks, Kind::Other]
-        .iter()
-        .map(|k| {
-            let (n, t) = sums.kinds.get(k).copied().unwrap_or_default();
-            format!("{} {:.1} ms in {:.0}", k.name(), ms(t), n as f64 / frames)
-        })
-        .collect();
-    kinds.push(format!(
-        "{:.1} pairs not written",
-        sums.lost as f64 / frames
-    ));
-    tracing::info!(
-        "renderer port RT: the card's time on dispatches per frame, by their own stamps (VICTORY_RT_STAMPS=1): {}",
-        kinds.join(", ")
-    );
+    if on() {
+        let mut kinds: Vec<String> = [Kind::Builder, Kind::Walks, Kind::Other]
+            .iter()
+            .map(|k| {
+                let (n, t) = sums.kinds.get(k).copied().unwrap_or_default();
+                format!("{} {:.1} ms in {:.0}", k.name(), ms(t), n as f64 / frames)
+            })
+            .collect();
+        kinds.push(format!(
+            "{:.1} pairs not written",
+            sums.lost as f64 / frames
+        ));
+        tracing::info!(
+            "renderer port RT: the card's time on dispatches per frame, by their own stamps (VICTORY_RT_STAMPS=1): {}",
+            kinds.join(", ")
+        );
+    }
+    let mut groups: Vec<(&str, (u64, u64))> = sums.groups.drain().collect();
+    groups.sort_unstable_by_key(|(_, (_, t))| std::cmp::Reverse(*t));
+    if !groups.is_empty() {
+        let text: Vec<String> = groups
+            .iter()
+            .map(|(group, (n, t))| {
+                format!("[{group}] {:.3} ms in {:.1}", ms(*t), *n as f64 / frames)
+            })
+            .collect();
+        tracing::info!(
+            "pass times: groups per frame over {frames:.0} frames, {:.1} pairs not written: {}",
+            sums.lost as f64 / frames,
+            text.join("; ")
+        );
+    }
     let mut top: Vec<(usize, (Kind, u64, u64))> = sums.pipelines.drain().collect();
     top.sort_unstable_by_key(|(_, (_, _, t))| std::cmp::Reverse(*t));
-    for (pso, (kind, n, t)) in top.into_iter().take(12) {
+    let most = if pass_times() { TOP_PASSES } else { TOP };
+    for (pso, (kind, n, t)) in top.into_iter().take(most) {
         let name = sums.names.get(&pso).map_or("?", String::as_str);
         tracing::info!(
-            "renderer port RT: dispatches by their own stamps per frame: {:.2} ms in {:.1} ({}) {name}",
+            "pass times: pipeline per frame over {frames:.0} frames: {:.3} ms in {:.1} ({}) {name}",
             ms(t),
             n as f64 / frames,
             kind.name()

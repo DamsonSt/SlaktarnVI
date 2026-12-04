@@ -474,6 +474,9 @@ What the launcher sets, for runs without it. Any of these in the environment win
 | `VICTORY_PANEL=1` (or `compact`) | The numbers' panel at the start (F3 shows and hides it) |
 | `VICTORY_KBM=1` | Keyboard and mouse play |
 | `VICTORY_CARD_POOL=0` | Small card buffers each in memory of their own again |
+| `VICTORY_CARD_KEPT_MB=11264` | Card memory kept from title memory, in MiB (default 12288, least 6144). Less gives the title more room and everything else less. Not measured |
+| `VICTORY_VRAM_HEADROOM_MB=1536` | Card memory never counted as the program's, whatever budget the system reports (unset: 1536, a tenth of cards under 15 GB; 0: none). `VICTORY_VRAM_BUDGET_MB` overrides it |
+| `VICTORY_PASS_TIMES=1` | Diagnostics build only: the card's time by group and pipeline in the log; `linux/pass-times.py` adds it up |
 | `VICTORY_SKIP_BINK=intro` | Skip the movies of the first 90 s (logos, intro); `intro,<seconds>` for another time; `1` every movie that plays once (the TVs too), `all` the menu's too (launcher: Skip the intro) |
 | `RT=1` | The title's ray tracing |
 

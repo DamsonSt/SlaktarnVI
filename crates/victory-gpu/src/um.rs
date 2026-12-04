@@ -243,7 +243,11 @@ unsafe impl Sync for Um {}
 static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 static LIVE_VRAM: AtomicU64 = AtomicU64::new(0);
 
+/// The card's memory kept from title memory, for everything else (textures,
+/// targets, other programs), unless [`card_kept`] is told otherwise.
 const CARD_KEPT_FOR_HOST: u64 = 12 << 30;
+/// The least [`card_kept`] can be set to.
+const CARD_KEPT_AT_LEAST: u64 = 6 << 30;
 const CARD_FOR_TITLE_AT_LEAST: u64 = 1 << 30;
 
 const PAGES: usize = 1 << 21;
@@ -494,6 +498,16 @@ fn symbol<T: Copy>(library: *mut c_void, name: &std::ffi::CStr) -> Option<T> {
     Some(unsafe { std::mem::transmute_copy(&at) })
 }
 
+/// `VICTORY_CARD_KEPT_MB`: the card's memory kept from title memory, in MiB
+/// ([`CARD_KEPT_AT_LEAST`] or more). Less leaves the title more room on the
+/// card and everything else less. Unset, or no number: [`CARD_KEPT_FOR_HOST`].
+fn card_kept(set: Option<&str>) -> u64 {
+    set.and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(CARD_KEPT_FOR_HOST, |mb| {
+            mb.saturating_mul(1 << 20).max(CARD_KEPT_AT_LEAST)
+        })
+}
+
 fn card_memory(memory: &MemoryProperties) -> Option<(u32, u64)> {
     let kinds = &memory.kinds[..memory.types as usize];
     let kind = kinds
@@ -507,10 +521,16 @@ fn card_memory(memory: &MemoryProperties) -> Option<(u32, u64)> {
         );
         return None;
     }
+    let kept = card_kept(std::env::var("VICTORY_CARD_KEPT_MB").ok().as_deref());
+    tracing::info!(
+        card_mb = reached >> 20,
+        kept_mb = kept >> 20,
+        "unified memory: card memory kept from title memory (VICTORY_CARD_KEPT_MB)"
+    );
     Some((
         kind as u32,
         reached
-            .saturating_sub(CARD_KEPT_FOR_HOST)
+            .saturating_sub(kept)
             .max(CARD_FOR_TITLE_AT_LEAST),
     ))
 }
@@ -1833,4 +1853,22 @@ pub(crate) fn line() -> Option<String> {
         skipped >> 20,
         read >> 20
     ))
+}
+
+#[cfg(test)]
+mod card_kept_tests {
+    use super::{CARD_KEPT_AT_LEAST, CARD_KEPT_FOR_HOST, card_kept};
+
+    #[test]
+    fn unset_or_unreadable_keeps_the_default() {
+        assert_eq!(card_kept(None), CARD_KEPT_FOR_HOST);
+        assert_eq!(card_kept(Some("")), CARD_KEPT_FOR_HOST);
+        assert_eq!(card_kept(Some("11GB")), CARD_KEPT_FOR_HOST);
+    }
+
+    #[test]
+    fn a_number_is_mebibytes_with_a_floor() {
+        assert_eq!(card_kept(Some(" 11264 ")), 11 << 30);
+        assert_eq!(card_kept(Some("0")), CARD_KEPT_AT_LEAST);
+    }
 }

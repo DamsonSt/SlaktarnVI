@@ -8658,7 +8658,8 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
 
 /// `VICTORY_VRAM_BUDGET_MB`: the card's memory every budget-led choice
 /// (texture room, spare blocks, staging, mip caps) counts on, in place of
-/// the budget the system reports, above or below it. Unset: the system's.
+/// the budget the system reports, above or below it. Unset: the system's, up
+/// to [`budget_ceiling`].
 /// The system's budget is the card less what other programs hold; above it,
 /// new memory makes the kernel move buffers to the PC's memory, the least
 /// recently used first, whosever they are, unless the title's cgroup is
@@ -8675,7 +8676,77 @@ fn vram_budget() -> Option<u64> {
     })
 }
 
+/// The most of a card's memory the system's budget is counted for: all but
+/// `VICTORY_VRAM_HEADROOM_MB` (unset: 1,536 MB, a tenth of the card where
+/// that is less; 0: all of it). A budget of the whole card leaves nothing for
+/// other programs: on a 16 GB RX 6800 it rose from 15,200 to 16,368 MB, the
+/// textures filled up towards it, and the frame rate halved as memory moved
+/// to the PC's.
+fn budget_ceiling(card: u64, headroom: Option<&str>) -> u64 {
+    let headroom = headroom
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or((1536u64 << 20).min(card / 10), |mb| {
+            mb.saturating_mul(1 << 20)
+        });
+    // (A card of unknown size, or a headroom as large as the card: no ceiling.)
+    if card <= headroom {
+        u64::MAX
+    } else {
+        card - headroom
+    }
+}
+
+#[cfg(test)]
+mod budget_ceiling_tests {
+    use super::budget_ceiling;
+
+    const MB: u64 = 1 << 20;
+
+    #[test]
+    fn a_tenth_of_the_card_up_to_1536_mb_is_held_back() {
+        assert_eq!(budget_ceiling(16368 * MB, None), (16368 - 1536) * MB);
+        assert_eq!(budget_ceiling(8000 * MB, None), 7200 * MB);
+    }
+
+    #[test]
+    fn the_headroom_can_be_set() {
+        assert_eq!(budget_ceiling(16368 * MB, Some("2368")), 14000 * MB);
+        assert_eq!(budget_ceiling(16368 * MB, Some("0")), 16368 * MB);
+    }
+
+    #[test]
+    fn no_ceiling_without_a_card_size_or_with_too_much_headroom() {
+        assert_eq!(budget_ceiling(0, None), u64::MAX);
+        assert_eq!(budget_ceiling(16368 * MB, Some("20000")), u64::MAX);
+    }
+}
+
 impl Host {
+    /// The system's budget of the card's memory, held under
+    /// [`budget_ceiling`].
+    fn held_budget(&self, system: u64) -> u64 {
+        static CEILING: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let ceiling = *CEILING.get_or_init(|| {
+            let card = self
+                .adapter
+                .as_ref()
+                // SAFETY: a plain query that returns a structure.
+                .and_then(|a| unsafe { a.GetDesc1() }.ok())
+                .map_or(0, |desc| desc.DedicatedVideoMemory as u64);
+            let ceiling = budget_ceiling(
+                card,
+                std::env::var("VICTORY_VRAM_HEADROOM_MB").ok().as_deref(),
+            );
+            tracing::info!(
+                card_mb = card >> 20,
+                most_counted_mb = ceiling.min(card) >> 20,
+                "the system's budget of the card's memory is counted up to a ceiling (VICTORY_VRAM_HEADROOM_MB)"
+            );
+            ceiling
+        });
+        system.min(ceiling)
+    }
+
     /// The card's memory as the system accounts it to this process, in
     /// bytes: the budget and the use of the card's own memory, then of the
     /// PC's memory shared with the card (where the system moves what does
@@ -8715,7 +8786,7 @@ impl Host {
             self.log_video_memory("right after that change");
         }
         Some([
-            vram_budget().unwrap_or(own.Budget),
+            vram_budget().unwrap_or_else(|| self.held_budget(own.Budget)),
             own.CurrentUsage,
             shared.Budget,
             shared.CurrentUsage,
