@@ -495,6 +495,27 @@ Switches: `VICTORY_FG_VSYNC=1` waits for the screen (off: frames may tear withou
 `VICTORY_FG_BUFFERS=8` (2 to 8) back buffers, `VICTORY_FG_GROW=0` makes the generator again at every change of the
 render size, `VICTORY_FG_PAUSE=0` waits for queued frames whenever a frame has no new upscale.
 
+Two more, both off, which gained little where measured (RX 6800): `VICTORY_FG_SLEEP=1` has AMD's swap chain
+sleep while it waits instead of spinning on a core each; `VICTORY_FG_ASYNC=1` runs the interpolation on a
+compute queue.
+
+**Own presentation (a prototype)**, the launcher's *Frame generation, own presentation*, `VICTORY_FG_OWN=1`:
+AMD's generator on a plain swap chain, the frames presented by a thread of this program. It generates, and costs
+less than AMD's swap chain, but frames come out unevenly and late: not for playing yet.
+
+#### Frame generation by a Vulkan layer
+
+The launcher's *Frame generation with AFMF* turns on [afmf-linux](https://github.com/serialexperimentslainnnn/afmf-linux)
+(MIT), installed on its own: it makes frames from the picture alone and, on an RX 6800, cost almost no real frame
+rate (33 fps with it and without). *Frame generation with lsfg-vk* does the same for
+[lsfg-vk](https://github.com/PancakeTAS/lsfg-vk), which needs Lossless Scaling from Steam.
+
+`linux/afmf-linux-rdna2.patch` holds changes to afmf-linux 1.3.1 for RDNA2 and low frame rates (a queue of its
+own, steadier pacing). Apply it to that source and build it as its own instructions say:
+`git am /path/to/SlaktarnVI/linux/afmf-linux-rdna2.patch`. With AFMF on, `run-xmem.sh` keeps it on at every frame
+rate (`AFMF_MIN_FPS=0`, `AFMF_GOVERNOR=0`, `AFMF_EXTRA_IMAGES=3`, `AFMF_SEARCH_MODE=high`; set any of them to
+change it). Below about 30 real fps expect delay and artefacts when the camera turns.
+
 ## Keyboard and mouse
 
 On in the launcher (**Controls**). **Click into the window** to hold the mouse; **F2**, **Esc** or **Alt+Tab**

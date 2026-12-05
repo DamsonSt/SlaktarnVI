@@ -553,6 +553,9 @@ class Settings:
     fsr4_lite: bool = False  # FSR 4's smaller model on a card that does not run FSR 4
     frame_generation: bool = False
     fg_vsync: bool = False  # frame generation waits for the screen
+    fg_own: bool = False  # AMD's frame generation, presented by a thread of ours (a prototype)
+    lsfg: bool = False  # frames made by the lsfg-vk layer instead of FSR
+    afmf: bool = False  # frames made by the afmf-linux layer instead of FSR
     frame_cap: str = "60 fps"
     reflections_hold: bool = True
     rt_off_shadows: bool = True  # without ray tracing: rays miss, shadow rays are blocked
@@ -795,7 +798,7 @@ def launch_env(s: Settings) -> dict[str, str]:
     # The interface on a plane of its own, laid out for 4K: below it the HUD and menus came out 1.5 to 2
     # times too large (issue 41 of SlaktarnVI). With frame generation also at 4K: what lies on the plane
     # is not interpolated with the world, so the HUD stands still.
-    generated = s.frame_generation and s.upscaler == "fsr" and fsr_there()
+    generated = (s.frame_generation or s.fg_own) and not (s.lsfg or s.afmf) and s.upscaler == "fsr" and fsr_there()
     if s.ui_4k and (s.resolution != "3840x2160" or generated):
         env["VICTORY_UI_PLANE"] = "3840x2160"
     if s.keyboard_mouse:
@@ -827,11 +830,17 @@ def launch_env(s: Settings) -> dict[str, str]:
         if fsr4:
             env["FSR4_UPGRADE"] = "1"
             env["PROTON_FSR4_UPGRADE"] = "1"
-        if s.frame_generation:
+        if (s.frame_generation or s.fg_own) and not (s.lsfg or s.afmf):
             env["VICTORY_FIDELITYFX_FRAMEGEN"] = "1"
             env["VICTORY_FG_VSYNC"] = "1" if s.fg_vsync else "0"
+            if s.fg_own:
+                env["VICTORY_FG_OWN"] = "1"
     if s.ray_tracing:
         env["RT"] = "1"
+    if s.lsfg:
+        env["LSFG"] = "1"
+    elif s.afmf:
+        env["AFMF"] = "1"
     return env
 
 
@@ -1418,6 +1427,17 @@ def run_window() -> int:
             self.fg_vsync = Toggle()
             rows.add("Frame generation V-Sync", "No tearing, but the real rate is held to half the screen's refresh rate or less.",
                      self.fg_vsync)
+            self.fg_own = Toggle()
+            rows.add("Frame generation, own presentation (experimental)", "AMD's FSR frame generation with the game's motion data, "
+                     "shown by a thread of this program in place of AMD's swap chain. A prototype; takes the place of "
+                     "Frame generation above while on.", self.fg_own)
+            self.lsfg = Toggle()
+            rows.add("Frame generation with lsfg-vk", "Frames made by the installed lsfg-vk layer, with its own settings "
+                     "(lsfg-vk's window). FSR frame generation stays off meanwhile. Needs Lossless Scaling from Steam.",
+                     self.lsfg)
+            self.afmf = Toggle()
+            rows.add("Frame generation with AFMF", "Frames made by the installed afmf-linux layer, from the picture alone. "
+                     "FSR frame generation stays off meanwhile. Not together with lsfg-vk, which goes first.", self.afmf)
             rows = group(v, "Detail")
             self.detail = QComboBox()
             for key, (name, _) in DETAIL.items():
@@ -1677,7 +1697,7 @@ def run_window() -> int:
         # Settings <-> widgets.
         def toggles(self) -> list:
             return [self.fullscreen, self.ui_4k, self.fsr4, self.fsr4_lite, self.frame_generation, self.reflections_hold, self.ray_tracing,
-                    self.rt_off_shadows, self.sky_miss_skip, self.room_light, self.indoor_haze, self.fg_vsync, self.tearing,
+                    self.rt_off_shadows, self.sky_miss_skip, self.room_light, self.indoor_haze, self.fg_vsync, self.fg_own, self.lsfg, self.afmf, self.tearing,
                     *self.experiments.values(),
                     self.stats_overlay, self.hw_log,
                     self.keyboard_mouse, self.mouse_invert_y, self.music]
@@ -1719,6 +1739,9 @@ def run_window() -> int:
             self.fsr4_lite.setChecked(s.fsr4_lite)
             self.frame_generation.setChecked(s.frame_generation)
             self.fg_vsync.setChecked(s.fg_vsync)
+            self.fg_own.setChecked(s.fg_own)
+            self.lsfg.setChecked(s.lsfg)
+            self.afmf.setChecked(s.afmf)
             self.stats_overlay.setChecked(s.stats_overlay)
             self.stats_overlay_style.setCurrentIndex(max(0, self.stats_overlay_style.findData(s.stats_overlay_style)))
             self.hw_log.setChecked(s.hw_log)
@@ -1764,6 +1787,9 @@ def run_window() -> int:
             s.fsr4_lite = self.fsr4_lite.isChecked()
             s.frame_generation = self.frame_generation.isChecked()
             s.fg_vsync = self.fg_vsync.isChecked()
+            s.fg_own = self.fg_own.isChecked()
+            s.lsfg = self.lsfg.isChecked()
+            s.afmf = self.afmf.isChecked()
             s.stats_overlay = self.stats_overlay.isChecked()
             s.stats_overlay_style = self.stats_overlay_style.currentData()
             s.hw_log = self.hw_log.isChecked()
@@ -1780,7 +1806,7 @@ def run_window() -> int:
         def refresh(self) -> None:
             s = self.s
             fsr = self.upscaler.currentData() == "fsr" and fsr_there()
-            for w in (self.fsr_quality, self.fsr4, self.fsr4_lite, self.frame_generation, self.fg_vsync):
+            for w in (self.fsr_quality, self.fsr4, self.fsr4_lite, self.frame_generation, self.fg_vsync, self.fg_own):
                 w.setEnabled(fsr)
             self.ambient_label.setText(f"{self.ambient.value() / 100:.2f}")
             for bar, value in ((self.mouse_sens, self.mouse_sens_label), (self.mouse_sens_y, self.mouse_sens_y_label),
@@ -1796,7 +1822,7 @@ def run_window() -> int:
             self.music_volume_label.setText(f"{self.music_volume.value()}%")
             up = f"{fsr_name(s)} {s.fsr_quality}" if s.upscaler == "fsr" else "GAME UPSCALER"
             chips = [s.resolution, up.upper(),
-                     "FRAME GENERATION" if s.upscaler == "fsr" and s.frame_generation else "NO FRAME GENERATION",
+                     "LSFG FRAME GENERATION" if s.lsfg else "AFMF FRAME GENERATION" if s.afmf else "OWN FRAME GENERATION" if s.upscaler == "fsr" and s.fg_own else "FRAME GENERATION" if s.upscaler == "fsr" and s.frame_generation else "NO FRAME GENERATION",
                      "SERIES X", s.frame_cap.upper()]
             for c, text in zip(self.chip_labels, chips):
                 c.setText(text)
@@ -1977,7 +2003,7 @@ def run_window() -> int:
                 s = self.s
                 parts = [s.resolution,
                          (f"{fsr_name(s)} {s.fsr_quality}" if s.upscaler == "fsr" else "Game upscaler"),
-                         ("Frame generation" if s.upscaler == "fsr" and s.frame_generation else None),
+                         ("lsfg-vk frame generation" if s.lsfg else "AFMF frame generation" if s.afmf else "Frame generation (own presentation)" if s.upscaler == "fsr" and s.fg_own else "Frame generation" if s.upscaler == "fsr" and s.frame_generation else None),
                          "Series X", s.frame_cap]
                 if getattr(self, "last_session_text", None) is None:
                     self.last_session_text = last_session(LOG_FILE) or ""
@@ -2333,6 +2359,10 @@ def selftest() -> int:
     for name in ("S70", "S700"):  # the title's own upscaler, no frame generation
         own = launch_env(apply_preset(Settings(upscaler="fsr", frame_generation=True), name))
         assert not {"VICTORY_UPSCALER", "VICTORY_FIDELITYFX_DIR", "VICTORY_FIDELITYFX_FRAMEGEN", "FSR4_UPGRADE"} & set(own), own
+    own = launch_env(Settings(upscaler="fsr", fg_own=True))
+    if "VICTORY_UPSCALER" in own:
+        assert own["VICTORY_FIDELITYFX_FRAMEGEN"] == "1" and own["VICTORY_FG_OWN"] == "1", own
+    assert "VICTORY_FG_OWN" not in launch_env(Settings(upscaler="fsr", frame_generation=True))
     fsr = launch_env(Settings(upscaler="fsr", frame_generation=True))
     assert fsr["VICTORY_UPSCALER"] == "7" and fsr["VICTORY_FFX_SCALE"] == "0.6667" and fsr["VICTORY_FIDELITYFX_FRAMEGEN"] == "1", fsr
     assert fsr["FSR4_UPGRADE"] == "1" and fsr["VICTORY_FSR_VERSION"] == "4", fsr
@@ -2512,6 +2542,12 @@ def selftest() -> int:
     assert effects["VICTORY_MIP_BIAS"] == "-0.75" and all(effects[f"VICTORY_{k}"] == "1" for k in (
         "NO_VIGNETTE", "NO_AIM_VIGNETTE", "NO_SCREEN_GRADIENT", "NO_SCREEN_OVERLAY", "NO_LENS_FLARE", "NO_DOF",
         "SKIP_START", "LEGACY_MIN", "STREAM_ALIAS_REFRESH")), effects
+    layer = launch_env(Settings(upscaler="fsr", frame_generation=True, lsfg=True))
+    assert layer["LSFG"] == "1" and "VICTORY_FIDELITYFX_FRAMEGEN" not in layer
+    assert "LSFG" not in launch_env(Settings()) and "AFMF" not in launch_env(Settings())
+    fluid = launch_env(Settings(upscaler="fsr", frame_generation=True, afmf=True))
+    assert fluid["AFMF"] == "1" and "VICTORY_FIDELITYFX_FRAMEGEN" not in fluid
+    assert "AFMF" not in launch_env(Settings(lsfg=True, afmf=True))
     two = launch_env(Settings(low_memory_off=True, skip_effects=True))
     assert two["VICTORY_LOW_MEMORY"] == "0" and two["VICTORY_SKIP_PIPELINES"] == SKIPPED_EFFECTS, two
     can_fsr4 = lambda: True

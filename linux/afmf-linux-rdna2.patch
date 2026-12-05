@@ -1,0 +1,352 @@
+From 169726090fce3e4332791f389f206eda0f316a7b Mon Sep 17 00:00:00 2001
+From: DamsonSt <87865956+DamsonSt@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 16:43:04 +0200
+Subject: [PATCH] RDNA2 and low frame rates: a queue of the layer's own,
+ steadier pacing
+
+- AFMF_RESERVE_QUEUE (on): one compute queue is kept out of what the application is told of.
+- AFMF_PACE_FROM_READY (on): the half frame is counted from when the generated frame is ready.
+- AFMF_EVEN (on, below about 40 real fps): the generated frame waits for its turn too.
+- The pacing hold may reach half a frame at 5 fps.
+- The statistics line says how evenly frames go out and how late the real one does.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ src/config.c              | 18 ++++++++++
+ src/config.h              |  3 ++
+ src/layer.c               | 65 ++++++++++++++++++++++++++++++++++
+ src/swapchain_cadence.c   | 11 ++++--
+ src/swapchain_internal.h  |  9 ++++-
+ src/swapchain_presenter.c | 74 ++++++++++++++++++++++++++++++++++++---
+ 6 files changed, 173 insertions(+), 7 deletions(-)
+
+diff --git a/src/config.c b/src/config.c
+index 696f9fe..96c735a 100644
+--- a/src/config.c
++++ b/src/config.c
+@@ -121,6 +121,18 @@ static void init(void)
+     /* The block search's SAD on packed 16-bit pairs (shaderInt16, which the layer enables on the
+      * device when the application did not); 0 keeps the SDK's byte-at-a-time code. */
+     long sad_int16 = 1;
++    /* One compute queue kept out of what the application is told of, so that the layer has one of
++     * its own: behind the game's work in a shared queue the generated frames are ready late and
++     * unevenly. */
++    long reserve_queue = 1;
++    /* The half frame between the generated and the real one counted from when the generated one
++     * is ready, however late: where the graphics card is the limit it is ready a whole frame
++     * after the present call, and a hold that ends a frame after the call shows both at once. */
++    long pace_from_ready = 1;
++    /* The generated frame too waits for its turn: no sooner after the frame before it than most
++     * of half a frame time. At low and uneven rates the ready times jump about, and showing each
++     * generated frame at once hands the whole unevenness to the screen. Costs a little delay. */
++    long even = 1;
+ 
+     static const struct choice search_modes[] = {{"auto", AFMF_SEARCH_AUTO},
+                                                 {"standard", AFMF_SEARCH_STANDARD},
+@@ -151,6 +163,9 @@ static void init(void)
+     ok = read_bounded("AFMF_HUD_DETECT", 0, 1, &hud_detect) && ok;
+     ok = read_bounded("AFMF_DIRECT_INGEST", 0, 1, &direct_ingest) && ok;
+     ok = read_bounded("AFMF_SAD_INT16", 0, 1, &sad_int16) && ok;
++    ok = read_bounded("AFMF_RESERVE_QUEUE", 0, 1, &reserve_queue) && ok;
++    ok = read_bounded("AFMF_PACE_FROM_READY", 0, 1, &pace_from_ready) && ok;
++    ok = read_bounded("AFMF_EVEN", 0, 1, &even) && ok;
+ 
+     g_config.log_level = (int)log_level;
+     g_config.extra_images = (uint32_t)extra_images;
+@@ -175,6 +190,9 @@ static void init(void)
+     g_config.hud_detect = hud_detect != 0;
+     g_config.direct_ingest = direct_ingest != 0;
+     g_config.sad_int16 = sad_int16 != 0;
++    g_config.reserve_queue = reserve_queue != 0;
++    g_config.pace_from_ready = pace_from_ready != 0;
++    g_config.even = even != 0;
+     g_config.invalid = !ok;
+ }
+ 
+diff --git a/src/config.h b/src/config.h
+index 0e6f30c..574a049 100644
+--- a/src/config.h
++++ b/src/config.h
+@@ -46,6 +46,9 @@ struct afmf_config {
+     bool direct_ingest;          /* AFMF_DIRECT_INGEST: sample the game's frame straight into the ring and luma (SAMPLED usage) */
+     bool sad_int16;              /* AFMF_SAD_INT16=0: the block search's scalar SAD even where shaderInt16 is available */
+     uint32_t min_fps;            /* AFMF_MIN_FPS: no companions below this real frame rate (0 = always) */
++    bool reserve_queue;          /* AFMF_RESERVE_QUEUE=0 lets the application take every compute queue */
++    bool pace_from_ready;        /* AFMF_PACE_FROM_READY=0 counts the hold from the present call, one frame at most */
++    bool even;                   /* AFMF_EVEN=0 presents the generated frame as soon as it can */
+     bool invalid;                /* some variable was set but unparsable; caller reports it */
+ };
+ 
+diff --git a/src/layer.c b/src/layer.c
+index 90a3665..ac9ba58 100644
+--- a/src/layer.c
++++ b/src/layer.c
+@@ -124,6 +124,62 @@ SURFACE_HOOK(CreateXlibSurfaceKHR, "X11 (xlib)")
+ SURFACE_HOOK(CreateHeadlessSurfaceEXT, "headless")
+ SURFACE_HOOK(CreateDisplayPlaneSurfaceKHR, "direct display")
+ 
++/* ---- one compute queue kept for the layer -------------------------------------------------- */
++
++/* An application that takes every compute queue (vkd3d-proton on RADV: all four) leaves the layer
++ * to share one. It is told of one fewer in each compute-only family that has several; the layer
++ * itself asks below and sees them all. Not with AFMF_ASYNC=0, which uses no queue of its own. */
++static void keep_one_queue(VkQueueFamilyProperties *family)
++{
++    const struct afmf_config *cfg = afmf_config_get();
++    VkQueueFlags flags = family->queueFlags;
++    if (cfg->reserve_queue && cfg->async && !cfg->passive && (flags & VK_QUEUE_COMPUTE_BIT) &&
++        !(flags & VK_QUEUE_GRAPHICS_BIT) && family->queueCount >= 2)
++        family->queueCount--;
++}
++
++static VKAPI_ATTR void VKAPI_CALL afmf_GetPhysicalDeviceQueueFamilyProperties(
++    VkPhysicalDevice physical_device, uint32_t *count, VkQueueFamilyProperties *families)
++{
++    struct afmf_instance *inst = afmf_instance_find(dispatch_key(physical_device));
++    if (inst == NULL) {
++        *count = 0;
++        return;
++    }
++    inst->get_queue_family_properties(physical_device, count, families);
++    for (uint32_t i = 0; families != NULL && i < *count; i++)
++        keep_one_queue(&families[i]);
++}
++
++static void queue_families2(const char *name, VkPhysicalDevice physical_device, uint32_t *count,
++                            VkQueueFamilyProperties2 *families)
++{
++    struct afmf_instance *inst = afmf_instance_find(dispatch_key(physical_device));
++    PFN_vkGetPhysicalDeviceQueueFamilyProperties2 next =
++        inst == NULL ? NULL
++                     : (PFN_vkGetPhysicalDeviceQueueFamilyProperties2)inst->gipa(inst->handle, name);
++    if (next == NULL) {
++        *count = 0;
++        return;
++    }
++    next(physical_device, count, families);
++    for (uint32_t i = 0; families != NULL && i < *count; i++)
++        keep_one_queue(&families[i].queueFamilyProperties);
++}
++
++static VKAPI_ATTR void VKAPI_CALL afmf_GetPhysicalDeviceQueueFamilyProperties2(
++    VkPhysicalDevice physical_device, uint32_t *count, VkQueueFamilyProperties2 *families)
++{
++    queue_families2("vkGetPhysicalDeviceQueueFamilyProperties2", physical_device, count, families);
++}
++
++static VKAPI_ATTR void VKAPI_CALL afmf_GetPhysicalDeviceQueueFamilyProperties2KHR(
++    VkPhysicalDevice physical_device, uint32_t *count, VkQueueFamilyProperties2 *families)
++{
++    queue_families2("vkGetPhysicalDeviceQueueFamilyProperties2KHR", physical_device, count,
++                    families);
++}
++
+ /* ---- proc address routing ------------------------------------------------------------------ */
+ 
+ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL afmf_GetInstanceProcAddr(VkInstance instance,
+@@ -142,6 +198,13 @@ static const struct hook instance_hooks[] = {
+     HOOK(GetInstanceProcAddr), HOOK(CreateInstance), HOOK(DestroyInstance), HOOK(CreateDevice),
+ };
+ 
++/* Only handed out when the next layer/driver has them. */
++static const struct hook family_hooks[] = {
++    HOOK(GetPhysicalDeviceQueueFamilyProperties),
++    HOOK(GetPhysicalDeviceQueueFamilyProperties2),
++    HOOK(GetPhysicalDeviceQueueFamilyProperties2KHR),
++};
++
+ /* Only handed out when the next layer/driver has them (the platform extension is enabled). */
+ static const struct hook surface_hooks[] = {
+     HOOK(CreateWaylandSurfaceKHR),   HOOK(CreateXcbSurfaceKHR),          HOOK(CreateXlibSurfaceKHR),
+@@ -189,6 +252,8 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL afmf_GetInstanceProcAddr(VkInsta
+         fn = lookup(swapchain_hooks, ARRAY_LEN(swapchain_hooks), name);
+     if (fn == NULL)
+         fn = lookup(surface_hooks, ARRAY_LEN(surface_hooks), name);
++    if (fn == NULL)
++        fn = lookup(family_hooks, ARRAY_LEN(family_hooks), name);
+     if (fn != NULL)
+         return inst->gipa(instance, name) != NULL ? fn : NULL;
+     return inst->gipa(instance, name);
+diff --git a/src/swapchain_cadence.c b/src/swapchain_cadence.c
+index 5a309ec..3721f2f 100644
+--- a/src/swapchain_cadence.c
++++ b/src/swapchain_cadence.c
+@@ -42,13 +42,16 @@ uint64_t afmf_sc_update_cadence(struct afmf_device *dev, struct afmf_swapchain *
+     "%.2f ms between presents (%.0f real fps); in the hook %.0f us per present; work thread: "  \
+     "slot fence %.0f, acquire %.0f, record %.0f, submit %.0f; presentation thread: present "     \
+     "generated %.0f, present real %.0f, refill %.0f, gpu done +%.2f ms, pacing hold %.2f ms; "  \
+-    "governor step %u"
++    "governor step %u; on screen: %.2f ms apart, changing by %.2f ms; real frame after %.2f ms"
+ #define STATS_ARGS                                                                                \
+     (void *)sc->handle, sc->present_count, sc->generated, sc->skipped_no_image, frame_ms,       \
+         1e3 / frame_ms, 1e3 * sc->hook_ms / n, 1e3 * sc->fence_ms / n, 1e3 * sc->acquire_ms / n, \
+         1e3 * sc->record_ms / n, 1e3 * sc->submit_ms / n, 1e3 * sc->present_ms / n,             \
+         1e3 * sc->present_real_ms / n, 1e3 * sc->refill_ms / n, sc->gpu_delay_ms / n,           \
+-        sc->hold_ms / n, sc->governor_step
++        sc->hold_ms / n, sc->governor_step,                      \
++        sc->gaps ? sc->gap_sum_ms / (double)sc->gaps : 0.0,                                       \
++        sc->gaps ? sc->gap_change_ms / (double)sc->gaps : 0.0,                                    \
++        sc->lags ? sc->lag_sum_ms / (double)sc->lags : 0.0
+         pthread_mutex_lock(&sc->job_lock); /* the threads' counters */
+         if (afmf_config_get()->profile)
+             AFMF_INFO(STATS_LINE, STATS_ARGS);
+@@ -57,6 +60,10 @@ uint64_t afmf_sc_update_cadence(struct afmf_device *dev, struct afmf_swapchain *
+ #undef STATS_LINE
+ #undef STATS_ARGS
+         sc->present_ms = sc->present_real_ms = sc->refill_ms = sc->gpu_delay_ms = sc->hold_ms = 0.0;
++        sc->gap_sum_ms = sc->gap_change_ms = 0.0;
++        sc->gaps = 0;
++        sc->lag_sum_ms = 0.0;
++        sc->lags = 0;
+         sc->fence_ms = sc->acquire_ms = sc->record_ms = sc->submit_ms = 0.0;
+         pthread_mutex_unlock(&sc->job_lock);
+         sc->frame_time_ms_accum = 0.0;
+diff --git a/src/swapchain_internal.h b/src/swapchain_internal.h
+index 9f76d80..0393e76 100644
+--- a/src/swapchain_internal.h
++++ b/src/swapchain_internal.h
+@@ -29,7 +29,7 @@
+ #define AFMF_ACQUIRE_SLICE_NS 1000000ull
+ /* Pacing delay bounds for the real frame: half the frame time, clamped. */
+ #define AFMF_PACING_MIN_NS 500000ull
+-#define AFMF_PACING_MAX_NS 40000000ull /* half a frame down to 12.5 fps; AFMF_MIN_FPS=0 allows it */
++#define AFMF_PACING_MAX_NS 100000000ull /* half a frame down to 5 fps; AFMF_MIN_FPS=0 allows it */
+ /* Governor: the generated frame ready later than this fraction of the frame time, this many
+  * frames in a row, steps generation down; ready before the lower fraction for this many frames
+  * steps it back up. Steps: 0 everything, 1 five search levels, 2 one companion in two, 3 in three.
+@@ -145,6 +145,13 @@ struct afmf_swapchain {
+     double present_ms, present_real_ms, refill_ms, hold_ms;
+     double gpu_delay_ms; /* generated frame ready this long after the present call (GPU contention) */
+     double last_delay_ms; /* the latest such delay, what the governor reads */
++    /* How evenly frames are handed to the screen: the time between one and the next, and how
++     * much that differs from the time before (0: perfectly even). */
++    struct timespec shown_at;
++    double shown_gap_ms, gap_sum_ms, gap_change_ms;
++    uint64_t gaps;
++    double lag_sum_ms; /* from the application's present call to the real frame's own */
++    uint64_t lags;
+     /* Governor (hook side, under dev->lock with the cadence): current step and the streaks that
+      * move it. */
+     uint32_t governor_step;
+diff --git a/src/swapchain_presenter.c b/src/swapchain_presenter.c
+index eeeabce..6b73e34 100644
+--- a/src/swapchain_presenter.c
++++ b/src/swapchain_presenter.c
+@@ -99,6 +99,43 @@ static VkResult present_one(struct afmf_device *dev, struct afmf_swapchain *sc,
+     return res;
+ }
+ 
++/* A frame is ready for the screen at `at`. Caller holds job_lock. */
++static void note_shown(struct afmf_swapchain *sc, const struct timespec *at)
++{
++    if (sc->shown_at.tv_sec != 0) {
++        double gap = elapsed_ms(&sc->shown_at, at);
++        if (gap < 0.0)
++            gap = 0.0;
++        if (gap < 250.0) { /* (loading pauses say nothing of the pacing) */
++            double change = gap - sc->shown_gap_ms;
++            sc->gap_sum_ms += gap;
++            sc->gap_change_ms += change < 0.0 ? -change : change;
++            sc->shown_gap_ms = gap;
++            sc->gaps++;
++        }
++    }
++    sc->shown_at = *at;
++}
++
++/* Holds the generated frame until its turn: its GPU work done, and most of half a frame time
++ * since the frame shown last. Less than the whole half, so that delay never piles up: a stretch
++ * of late frames is caught up with, a little each frame. A second frame waiting or a teardown
++ * ends it. */
++static void wait_for_turn(struct afmf_device *dev, struct afmf_swapchain *sc,
++                          const struct afmf_present_job *job)
++{
++    (void)dev->fns.wait_for_fences(dev->handle, 1, &job->done, VK_TRUE, 250000000ull);
++    pthread_mutex_lock(&sc->job_lock);
++    if (sc->shown_at.tv_sec != 0) {
++        struct timespec turn = sc->shown_at;
++        timespec_add_ns(&turn, job->hold_ns / 10u * 9u);
++        while (!sc->presenter_stop && sc->job_count < 3 &&
++               pthread_cond_timedwait(&sc->job_cond, &sc->job_lock, &turn) != ETIMEDOUT)
++            ;
++    }
++    pthread_mutex_unlock(&sc->job_lock);
++}
++
+ void *afmf_sc_presenter_main(void *arg)
+ {
+     struct afmf_swapchain *sc = arg;
+@@ -116,6 +153,14 @@ void *afmf_sc_presenter_main(void *arg)
+         VkResult first = VK_SUCCESS;
+         if (job.generate) {
+             pthread_mutex_unlock(&sc->job_lock);
++            /* Below about 40 real frames a second; above it the ready times are steady
++             * and the wait only adds delay. */
++            const bool even = afmf_config_get()->even && job.hold_ns >= 12500000ull && !draining;
++            struct timespec turned = job.arrival;
++            if (even) {
++                wait_for_turn(dev, sc, &job);
++                (void)clock_gettime(CLOCK_MONOTONIC, &turned);
++            }
+             first = present_one(dev, sc, job.companion_image, sc->sem_generated[job.companion_image],
+                                 &job, false);
+             /* Hold the real frame back so the generated one gets its half of the interval. The
+@@ -125,23 +170,37 @@ void *afmf_sc_presenter_main(void *arg)
+              * (teardown) cuts the wait short. */
+             struct timespec until = job.arrival;
+             if (job.hold_ns > 0 && !draining) {
+-                (void)dev->fns.wait_for_fences(dev->handle, 1, &job.done, VK_TRUE, 2 * job.hold_ns);
++                const bool from_ready = afmf_config_get()->pace_from_ready;
++                (void)dev->fns.wait_for_fences(dev->handle, 1, &job.done, VK_TRUE,
++                                               from_ready ? 250000000ull : 2 * job.hold_ns);
+                 struct timespec ready;
+                 (void)clock_gettime(CLOCK_MONOTONIC, &ready);
+                 double delay_ms = elapsed_ms(&job.arrival, &ready);
+                 if (delay_ms < 0.0)
+                     delay_ms = 0.0;
+                 uint64_t delay_ns = (uint64_t)(delay_ms * 1e6);
+-                uint64_t hold = job.hold_ns + (delay_ns < job.hold_ns ? delay_ns : job.hold_ns);
+-                timespec_add_ns(&until, hold);
++                uint64_t hold = job.hold_ns + (from_ready || delay_ns < job.hold_ns ? delay_ns : job.hold_ns);
++                if (even) {
++                    /* Half a frame time after the generated frame's own present. */
++                    until = turned;
++                    timespec_add_ns(&until, job.hold_ns);
++                    hold = job.hold_ns;
++                    ready = turned;
++                } else {
++                    timespec_add_ns(&until, hold);
++                }
+                 pthread_mutex_lock(&sc->job_lock);
+                 sc->gpu_delay_ms += delay_ms;
+                 sc->last_delay_ms = delay_ms;
+                 sc->hold_ms += (double)hold / 1e6;
++                note_shown(sc, &ready);
+                 /* The next real frame arriving ends the hold: past that point it only piles
+                  * latency and images up (after a hitch the frame time EMA overstates the
+                  * frame for a while). The hook broadcasts job_cond when it queues. */
+-                while (!sc->presenter_stop && sc->job_count < 2 &&
++                /* Counted from the ready frame, the next one is expected to arrive during the
++                 * hold: only a second one waiting says that this thread has fallen behind. */
++                const uint32_t behind = from_ready ? 3u : 2u;
++                while (!sc->presenter_stop && sc->job_count < behind &&
+                        pthread_cond_timedwait(&sc->job_cond, &sc->job_lock, &until) != ETIMEDOUT)
+                     ;
+             } else {
+@@ -149,6 +208,13 @@ void *afmf_sc_presenter_main(void *arg)
+             }
+         }
+         pthread_mutex_unlock(&sc->job_lock);
++        struct timespec now_real;
++        (void)clock_gettime(CLOCK_MONOTONIC, &now_real);
++        pthread_mutex_lock(&sc->job_lock);
++        note_shown(sc, &now_real);
++        sc->lag_sum_ms += elapsed_ms(&job.arrival, &now_real);
++        sc->lags++;
++        pthread_mutex_unlock(&sc->job_lock);
+         VkResult second = present_one(dev, sc, job.real_image,
+                                       job.real_unwaited ? VK_NULL_HANDLE : sc->sem_real[job.real_image],
+                                       &job, true);
+-- 
+2.56.1
+

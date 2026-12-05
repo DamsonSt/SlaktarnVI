@@ -7488,6 +7488,8 @@ struct Presenter {
     panel: panel::Panel,
     guide: guide::Boxes,
     framegen: Option<crate::framegen::Presentation>,
+    /// Frame generation with a presentation of our own, a prototype.
+    own: Option<crate::framegen::own::Own>,
     /// The swap chain's back buffers and flags, kept when it is resized.
     buffers: u32,
     flags: DXGI_SWAP_CHAIN_FLAG,
@@ -8059,7 +8061,7 @@ impl Host {
         }
         // With black bars the swap chain is the window's size and the frame
         // is drawn into it; else the swap chain is the frame's size.
-        let window = (p.framegen.is_none() && crate::pillarbox::enabled())
+        let window = (p.framegen.is_none() && p.own.is_none() && crate::pillarbox::enabled())
             .then(|| {
                 let mut rect = RECT::default();
                 // SAFETY: the window we present to; `rect` is ours.
@@ -8091,6 +8093,9 @@ impl Host {
         if (p.width, p.height, p.format) != (back_width, back_height, format) {
             if let Some(fg) = &mut p.framegen {
                 fg.disable(&p.swap_chain);
+            }
+            if let Some(own) = &p.own {
+                own.flush();
             }
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
@@ -8149,7 +8154,10 @@ impl Host {
         let state = D3D12_RESOURCE_STATES(state_u32 as i32);
         // SAFETY: our swap chain, list and live source texture(s).
         unsafe {
-            let index = p.swap_chain.GetCurrentBackBufferIndex();
+            let index = match &mut p.own {
+                Some(own) => own.index(),
+                None => p.swap_chain.GetCurrentBackBufferIndex(),
+            };
             let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
                 return None;
             };
@@ -8494,8 +8502,30 @@ impl Host {
                 ));
                 list.ResourceBarrier(&post);
             }
+            let own_generated = match &mut p.own {
+                Some(own) => {
+                    // (With two planes the lower one is the frame without the
+                    // interface.)
+                    let scene = overlay.map(|_| (texture, state));
+                    own.record(
+                        &self.device,
+                        copy,
+                        index,
+                        p.buffers,
+                        [p.width, p.height],
+                        p.format,
+                        frame,
+                        scene,
+                    )
+                }
+                None => false,
+            };
             copy.close();
-            let held = p.framegen.as_mut().and_then(|fg| fg.take_held());
+            let held = p
+                .framegen
+                .as_mut()
+                .and_then(|fg| fg.take_held())
+                .or_else(|| p.own.as_mut().and_then(|own| own.take_held()));
             let flown = match slot {
                 Some(i) => {
                     let flown = self.execute_own(copy);
@@ -8532,7 +8562,14 @@ impl Host {
             } else {
                 DXGI_PRESENT(0)
             };
-            let mut status = p.swap_chain.Present(interval, flags);
+            let mut status = match &mut p.own {
+                // The presents are the prototype's thread's.
+                Some(own) => {
+                    own.submit(own_generated, interval, flags);
+                    windows::Win32::Foundation::S_OK
+                }
+                None => p.swap_chain.Present(interval, flags),
+            };
             if status.is_err() && flags == DXGI_PRESENT_ALLOW_TEARING {
                 tracing::warn!(?status, frame, "a present that may tear was refused; no more of them");
                 p.tearing = false;
@@ -8608,7 +8645,8 @@ impl Host {
             // tear unless they are to wait for the screen; if the proxy takes
             // no such chain, it is asked for one that does not tear.
             let mut proxy = None;
-            if crate::framegen::enabled() {
+            let own_asked = crate::framegen::own::asked();
+            if crate::framegen::enabled() && !own_asked {
                 let may_tear = may_tear && !crate::framegen::vsync();
                 for tearing in [true, false] {
                     if tearing && !may_tear {
@@ -8640,6 +8678,10 @@ impl Host {
                     let create = |desc: &DXGI_SWAP_CHAIN_DESC1| {
                         factory.CreateSwapChainForHwnd(&self.queue, hwnd, desc, None, None)
                     };
+                    let mut desc = desc;
+                    if own_asked {
+                        desc.BufferCount = crate::framegen::own::BUFFERS;
+                    }
                     let mut asked = desc;
                     if may_tear {
                         asked.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32;
@@ -8653,7 +8695,7 @@ impl Host {
                         Err(e) => return Err(e),
                     };
                     tracing::info!(tearing, "swap chain");
-                    (chain.cast::<IDXGISwapChain3>()?, None, BUFFERS, tearing)
+                    (chain.cast::<IDXGISwapChain3>()?, None, desc.BufferCount, tearing)
                 }
             };
             let flags = if tearing {
@@ -8665,7 +8707,13 @@ impl Host {
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
+            let own = if own_asked {
+                crate::framegen::own::Own::new(&self.device, &self.queue, &swap_chain)
+            } else {
+                None
+            };
             Ok(Presenter {
+                own,
                 swap_chain,
                 width,
                 height,

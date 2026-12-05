@@ -35,7 +35,36 @@ if [ -f "$HERE/../patches/mesa.patch" ] && [ -f "$driver/valhalla-driver" ] && [
 fi
 export VK_DRIVER_FILES="$icd"
 # (Steam's and the user's own layers cannot be on this driver's side of the fence; lsfg has its own switch.)
-export DISABLE_LSFGVK="${DISABLE_LSFGVK:-1}"
+# LSFG=1 (the launcher: Frame generation with lsfg-vk): its layer is let into the game, not into
+# the preparation. (The loader leaves the layer out while DISABLE_LSFGVK is set at all, to 0 too.)
+if [ "${LSFG:-0}" = 1 ] && [ "$mode" = play ]; then
+    unset DISABLE_LSFGVK
+    if command -v lsfg-vk-cli >/dev/null 2>&1; then
+        said="$(lsfg-vk-cli validate 2>&1)" || printf 'VALHALLA: lsfg-vk will make no frames, its settings are at fault: %s\n' "$said" >> "$LOG"
+    else
+        echo "VALHALLA: lsfg-vk is not installed: no frames are made by it" >> "$LOG"
+    fi
+else
+    export DISABLE_LSFGVK=1
+fi
+# AFMF=1 (the launcher: Frame generation with AFMF): the afmf-linux layer, in the game alone. Not
+# beside lsfg-vk: two layers making frames fight over the same presents.
+if [ "${AFMF:-0}" = 1 ] && [ "${LSFG:-0}" != 1 ] && [ "$mode" = play ]; then
+    export AFMF_ENABLE=1
+    # (Its own floor of 30 fps would leave out most of this game.)
+    # Always on: no frame rate floor, no thinning out when the card is busy, one spare picture
+    # more so that fewer frames go without a generated one, and the wider motion search (the
+    # picture moves far between two frames at a low rate).
+    export AFMF_MIN_FPS="${AFMF_MIN_FPS:-0}" AFMF_GOVERNOR="${AFMF_GOVERNOR:-0}"
+    export AFMF_EXTRA_IMAGES="${AFMF_EXTRA_IMAGES:-3}" AFMF_SEARCH_MODE="${AFMF_SEARCH_MODE:-high}"
+    export AFMF_LOG="${AFMF_LOG:-2}"
+    # (Without it the layer counts its frames only when the game closes its window itself.)
+    export AFMF_PROFILE="${AFMF_PROFILE:-1}"
+    [ -e "$HOME/.local/share/vulkan/implicit_layer.d/afmf-linux.json" ] || [ -e /usr/share/vulkan/implicit_layer.d/afmf-linux.json ] ||
+        [ -e /usr/local/share/vulkan/implicit_layer.d/afmf-linux.json ] || echo "VALHALLA: afmf-linux is not installed: no frames are made by it" >> "$LOG"
+else
+    unset AFMF_ENABLE
+fi
 export MESA_SHADER_CACHE_DIR="${MESA_SHADER_CACHE_DIR:-$VALHALLA_HOME/mesa-cache}"
 # (On disk; 1 GB is Mesa's own limit. The launcher: Shader cache size.)
 export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-1G}"

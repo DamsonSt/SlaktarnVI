@@ -44,6 +44,9 @@ use windows::core::Interface;
 use crate::host::HostList;
 use crate::resource::HostTexture;
 
+/// A prototype: the same generator with a presentation of our own.
+pub(crate) mod own;
+
 const DLL: &str = "amd_fidelityfx_framegeneration_dx12.dll";
 const OK: u32 = 0;
 
@@ -61,6 +64,8 @@ const SWAPCHAIN_CREATE: u64 = 0x30006;
 const SWAPCHAIN_WAIT: u64 = 0x30007;
 const SWAPCHAIN_VERSION: u64 = 0x3000b;
 const SWAPCHAIN_UI: u64 = 0x30002;
+const SWAPCHAIN_KEY_VALUE: u64 = 0x30008;
+const KEY_FRAME_PACING_TUNING: u64 = 2;
 const TEXTURE_2D: u32 = 2;
 const RGBA8_UNORM: u32 = 10;
 const UI_PREMULTIPLIED: u32 = 1 << 0;
@@ -198,6 +203,24 @@ struct RegisterUi {
 }
 
 #[repr(C)]
+struct KeyValue {
+    header: Header,
+    key: u64,
+    value: u64,
+    pointer: *mut c_void,
+}
+
+/// The proxy's waiting: `FfxSwapchainFramePacingTuning`.
+#[repr(C)]
+struct PacingTuning {
+    safety_margin_ms: f32,
+    variance_factor: f32,
+    allow_hybrid_spin: bool,
+    hybrid_spin_time: u32,
+    wait_on_fence_object: bool,
+}
+
+#[repr(C)]
 struct ProviderVersion {
     header: Header,
     id: u64,
@@ -226,6 +249,8 @@ const _: () = {
     assert!(offset_of!(Generate, color) == 24);
     assert!(offset_of!(Generate, count) == 264);
     assert!(offset_of!(RegisterUi, flags) == 64);
+    assert!(size_of::<KeyValue>() == 40);
+    assert!(size_of::<PacingTuning>() == 20);
 };
 
 type CreateFn = unsafe extern "C" fn(*mut *mut c_void, *mut Header, *const c_void) -> u32;
@@ -361,6 +386,20 @@ fn parse_buffers(set: Option<&str>) -> u32 {
     set.and_then(|v| v.trim().parse().ok())
         .filter(|n| (2..=8).contains(n))
         .unwrap_or(8)
+}
+
+/// `VICTORY_FG_ASYNC` (off): the interpolation runs on a compute queue,
+/// beside the next frame's drawing, instead of in line on the title's queue.
+fn runs_async() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch("VICTORY_FG_ASYNC", false))
+}
+
+/// `VICTORY_FG_SLEEP` (off): the proxy's threads sleep while they wait,
+/// where as the SDK comes they spin on a core each.
+fn sleeps() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch("VICTORY_FG_SLEEP", false))
 }
 
 fn grows() -> bool {
@@ -622,6 +661,25 @@ impl Presentation {
             provider = proxy.provider(),
             "FidelityFX frame generation: proxy swap chain"
         );
+        if sleeps() {
+            let mut tuning = PacingTuning {
+                // (The SDK's own first two.)
+                safety_margin_ms: 0.1,
+                variance_factor: 0.1,
+                allow_hybrid_spin: true,
+                hybrid_spin_time: 2,
+                wait_on_fence_object: true,
+            };
+            let mut set = KeyValue {
+                header: header(SWAPCHAIN_KEY_VALUE),
+                key: KEY_FRAME_PACING_TUNING,
+                value: 0,
+                pointer: std::ptr::from_mut(&mut tuning).cast(),
+            };
+            let code = proxy.configure_raw(&mut set.header);
+            tracing::info!(code, "FidelityFX frame generation: waits that sleep asked for");
+        }
+        tracing::info!(r#async = runs_async(), "FidelityFX frame generation: interpolation queue");
         Some((
             swap_chain,
             Self {
@@ -726,7 +784,7 @@ impl Presentation {
             generate_user: generator
                 .map_or(null_mut(), |g| std::ptr::from_ref(g).cast_mut().cast()),
             enabled: armed,
-            allow_async: false,
+            allow_async: runs_async(),
             hudless: Resource {
                 resource: null_mut(),
                 description: [0; 8],
