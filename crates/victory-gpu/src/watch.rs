@@ -2677,6 +2677,57 @@ pub fn stream_completed(at: usize, len: usize) {
     crate::inplace::texture_write(at, len, "storage");
 }
 
+/// The ranges at which the other title views of their 64 KiB pages show the
+/// bytes `[at, at + len)`: those bytes alone, not the rest of the pages.
+fn other_views(at: usize, len: usize) -> Vec<(usize, usize)> {
+    let end = at.saturating_add(len);
+    let mut ranges = Vec::new();
+    for block in at / BLOCK..end.div_ceil(BLOCK) {
+        let page = block * BLOCK;
+        let offset = at.saturating_sub(page);
+        let bytes = (end - page).min(BLOCK) - offset;
+        for other in crate::inplace::pages_of(page) {
+            if other != page {
+                ranges.push((other + offset, bytes));
+            }
+        }
+    }
+    ranges
+}
+
+/// DirectStorage has written `[at, at + len)` at a plain address (writes by
+/// page list are told at every view already). With
+/// `VICTORY_STREAM_ALIAS_REFRESH=1` the textures the title places over the
+/// same bytes at other views are looked at again too, whether or not their
+/// pages' content is followed ([`crate::inplace::texture_write`]). After
+/// tyr0nsur/Darner's commit 0839189 (GPL-3.0-or-later).
+pub fn stream_aliases(at: usize, len: usize) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_STREAM_ALIAS_REFRESH").is_ok_and(|v| v == "1");
+        if on {
+            tracing::info!("streamed writes refresh textures at other views too (VICTORY_STREAM_ALIAS_REFRESH=1)");
+        }
+        on
+    });
+    if !on || len == 0 {
+        return;
+    }
+    let ranges = other_views(at, len);
+    if ranges.is_empty() {
+        return;
+    }
+    static TOLD: AtomicU64 = AtomicU64::new(0);
+    let told = TOLD.fetch_add(1, Relaxed) + 1;
+    if told.is_power_of_two() {
+        tracing::info!(writes = told, "streamed writes that other views showed");
+    }
+    for (other, bytes) in ranges {
+        crate::descriptor::host::remapped(other, bytes);
+    }
+}
+
 /// The runtime mapped a view of the physical bytes `[offset, offset + len)`
 /// of `section` (`crate::inplace::title_memory_view`): the view is
 /// writable, so the same bytes guarded at another view must be checked
@@ -3948,6 +3999,17 @@ mod tests {
         }
         // SAFETY: the section's last reference.
         unsafe { CloseHandle(section as *mut std::ffi::c_void) };
+    }
+
+    #[test]
+    fn a_streamed_write_names_the_same_bytes_at_the_other_views() {
+        const SIZE: usize = 2 * BLOCK;
+        let (section, one, two) = two_views(SIZE);
+        assert_eq!(super::other_views(one + 4096, 100), [(two + 4096, 100)]);
+        assert_eq!(super::other_views(two + BLOCK - 8, 24), [(one + BLOCK - 8, 8), (one + BLOCK, 16)]);
+        assert_eq!(super::other_views(one, 0), []);
+        drop_views(section, &[one, two], SIZE);
+        assert_eq!(super::other_views(one, 100), []);
     }
 
     /// The title wrote the pages of a guarded texture through another view

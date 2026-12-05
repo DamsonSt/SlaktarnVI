@@ -563,6 +563,16 @@ What the launcher sets, for runs without it. Any of these in the environment win
 | `VICTORY_FSR4_MODEL=lite` | FSR 4's Lite model from AMD's upscaler DLL on a card it is not offered to, such as desktop RDNA 2 (the launcher: FSR 4 Lite). The loaded copy of the DLL is changed in memory, and only the known build. Experimental; costs more than FSR 3.1 |
 | `VICTORY_LOW_MEMORY=0` | Title memory below 4 GiB is reached through copies, not in place (the launcher: Copy low memory) |
 | `VICTORY_SKIP_PIPELINES=<hashes>` | Draws and dispatches of these shaders are left out; the log says which of them the title has (the launcher: Leave out heat haze) |
+| `VICTORY_SHADOW_LIFT=<0 to 0.3>` | The darkest parts of the scene are brightened, before the interface (the launcher: Shadow lift) |
+| `VICTORY_EXPOSURE=<-2 to 2>` | The scene brighter or darker, in stops, before the interface (the launcher: Exposure) |
+| `VICTORY_AMBIENT_HOLD=<0 to 0.9>` | Rooms keep their light when the lamp leaves the view (the launcher: Keep room light, 0.6) |
+| `VICTORY_AMBIENT_AIR_ROOM=1` | The air in a dark room is held to the surface seen: no milky veil (the launcher: Less haze in dark rooms) |
+| `VICTORY_NO_VIGNETTE=1`, `VICTORY_NO_SCREEN_GRADIENT=1`, `VICTORY_NO_SCREEN_OVERLAY=1`, `VICTORY_NO_DOF=1` | The vignette, the dark screen edges, the screen overlay and depth of field are taken out of the post-processing shaders (the launcher's experimental switches) |
+| `VICTORY_NO_AIM_VIGNETTE=1`, `VICTORY_NO_LENS_FLARE=1` | No vignette when aiming or moving fast, no lens flare: patches of the 1.0.2.1 executable, left out on another build |
+| `VICTORY_SKIP_START=1` | A is pressed at the start screen until the world is first shown |
+| `VICTORY_MIP_BIAS=<number>` | A texture LOD bias on the title's samplers; below 0 is sharper (the launcher: -0.75) |
+| `VICTORY_STREAM_ALIAS_REFRESH=1` | After a streamed write, textures placed over the same bytes at other addresses are looked at again (stale or wrongly coloured textures) |
+| `VICTORY_LEGACY_MIN=1` | Another form of the console's multiply in shaders, which the AMD driver folds into one instruction; shaders are made again |
 | `VICTORY_PASS_TIMES=1` | Diagnostics build only: the card's time by group and pipeline in the log; `linux/pass-times.py` adds it up |
 | `VICTORY_SKIP_BINK=intro` | Skip the movies of the first 90 s (logos, intro); `intro,<seconds>` for another time; `1` every movie that plays once (the TVs too), `all` the menu's too (not used by the launcher) |
 | `RT=1` | The title's ray tracing |

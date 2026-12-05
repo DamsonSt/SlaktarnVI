@@ -491,6 +491,10 @@ SHADOWS: dict[str, tuple[str, dict[str, str]]] = {
     "lowest": ("Lowest", {"LOW_SHADOWS": "512", "SHADOW_CASCADES": "1", "SHADOW_DIST": "low",
                           "GRASS_SHADOWS": "0", "SHADOW_EXTRAS": "0"}),
 }
+# The darkest parts of the scene raised (VICTORY_SHADOW_LIFT), and the whole scene in stops
+# (VICTORY_EXPOSURE); both before the interface. The steps are Darner's.
+SHADOW_LIFTS = {"0": "Off", **{f"{n * 3 / 100:g}": f"{n * 10}%" for n in range(1, 11)}}
+EXPOSURES = {"-1": "-1 EV", "-0.5": "-0.5 EV", "0": "Off", "0.5": "+0.5 EV", "1": "+1 EV"}
 CARD_READS = {"auto": "Automatic", "1": "By the card", "0": "By the processor"}
 # The most disk the graphics driver's shader cache may take (MESA_SHADER_CACHE_MAX_SIZE); 1 GB is Mesa's own.
 CACHE_LIMITS = {"1G": "1 GB (default)", "2G": "2 GB", "4G": "4 GB", "8G": "8 GB"}
@@ -517,6 +521,23 @@ EXPERIMENTS: tuple[tuple[str, tuple[str, ...], str, str], ...] = (
      "measured on other cards."),
     ("skip_effects", (f"SKIP_PIPELINES={SKIPPED_EFFECTS}",), "Leave out heat haze",
      "Skips the heat haze. Perhaps a little faster."),
+    ("no_vignette", ("NO_VIGNETTE",), "No vignette", "Removes the picture's darkened corners."),
+    ("no_aim_vignette", ("NO_AIM_VIGNETTE",), "No aim and speed vignette",
+     "No darker vignette when aiming or moving fast. Game version 1.0.2.1 only."),
+    ("no_dark_edges", ("NO_SCREEN_GRADIENT",), "No dark screen edges",
+     "Removes the darkening at the top, bottom and sides, strongest at night."),
+    ("no_screen_overlay", ("NO_SCREEN_OVERLAY",), "No screen overlay",
+     "Removes the whole-screen texture blended over the picture."),
+    ("no_lens_flare", ("NO_LENS_FLARE",), "No lens flare", "Game version 1.0.2.1 only."),
+    ("no_dof", ("NO_DOF",), "No depth of field", "Keeps near and far things in focus."),
+    ("skip_start", ("SKIP_START",), "Answer the start screen",
+     "Presses A by itself until the world is first shown. It may also confirm what a menu offers on the way."),
+    ("sharper_textures", ("MIP_BIAS=-0.75",), "Sharper textures",
+     "Finer texture detail under upscaling. May shimmer, and takes a little more video memory."),
+    ("stream_refresh", ("STREAM_ALIAS_REFRESH",), "Refresh streamed textures",
+     "May help textures that show wrong colours or old pictures. May cost a little speed."),
+    ("legacy_min", ("LEGACY_MIN",), "Shorter shader multiplies",
+     "A form the AMD driver turns into one instruction. Prepare the shaders again after a change."),
 )
 
 
@@ -539,6 +560,10 @@ class Settings:
     tearing: bool = True  # frames are shown as soon as they are ready
     detail: str = "game"  # DETAIL
     shadows: str = "game"  # SHADOWS
+    shadow_lift: str = "0"  # SHADOW_LIFTS
+    exposure: str = "0"  # EXPOSURES
+    room_light: bool = False  # a room keeps its light when the lamp leaves the view
+    indoor_haze: bool = False  # the air in dark rooms held to the surface seen
     card_reads: str = "auto"  # CARD_READS: how title memory on the card is read
     shader_cache: str = "1G"  # CACHE_LIMITS
     late_fence: bool = False  # EXPERIMENTS
@@ -549,6 +574,16 @@ class Settings:
     heap_span_index: bool = False
     low_memory_off: bool = False
     skip_effects: bool = False
+    no_vignette: bool = False
+    no_aim_vignette: bool = False
+    no_dark_edges: bool = False
+    no_screen_overlay: bool = False
+    no_lens_flare: bool = False
+    no_dof: bool = False
+    skip_start: bool = False
+    sharper_textures: bool = False
+    legacy_min: bool = False
+    stream_refresh: bool = False
     ui_4k: bool = True  # the HUD and menus at their 4K size when the output is smaller
     ambient: float = 0.8
     ray_tracing: bool = False  # experimental, about a third slower
@@ -581,7 +616,8 @@ class Settings:
         s = Settings(**{k: v for k, v in data.items() if k in known})
         # Choices that are no more (a frame cap that was taken out) are the usual ones again, and a
         # preset is what it is now, not what it was when it was chosen.
-        for name, choices in (("frame_cap", FRAME_CAPS), ("fsr_quality", FSR_QUALITY), ("shader_cache", CACHE_LIMITS)):
+        for name, choices in (("frame_cap", FRAME_CAPS), ("fsr_quality", FSR_QUALITY), ("shader_cache", CACHE_LIMITS),
+                              ("shadow_lift", SHADOW_LIFTS), ("exposure", EXPOSURES)):
             if getattr(s, name) not in dict(choices):
                 setattr(s, name, getattr(Settings(), name))
         if s.resolution not in RESOLUTIONS:
@@ -738,6 +774,14 @@ def launch_env(s: Settings) -> dict[str, str]:
         "VICTORY_NEUTRAL_ALPHA": "127",
     }
     env["VICTORY_TEARING"] = "1" if s.tearing else "0"
+    if s.shadow_lift != "0":
+        env["VICTORY_SHADOW_LIFT"] = s.shadow_lift
+    if s.exposure != "0":
+        env["VICTORY_EXPOSURE"] = s.exposure
+    if s.room_light:
+        env["VICTORY_AMBIENT_HOLD"] = "0.6"
+    if s.indoor_haze:
+        env["VICTORY_AMBIENT_AIR_ROOM"] = "1"
     for table, chosen in ((DETAIL, s.detail), (SHADOWS, s.shadows)):
         env.update({f"VICTORY_{k}": v for k, v in table.get(chosen, ("", {}))[1].items()})
     if s.card_reads in ("0", "1"):
@@ -1397,6 +1441,19 @@ def run_window() -> int:
             sh.addWidget(self.ambient)
             sh.addWidget(self.ambient_label)
             rows.add("Indirect light", "The strength of the light that stands in for ray-traced bounce light.", slider)
+            self.shadow_lift = QComboBox()
+            for key, name in SHADOW_LIFTS.items():
+                self.shadow_lift.addItem(name, key)
+            rows.add("Shadow lift", "Brightens the darkest parts of the picture, not the interface. For scenes that "
+                     "look too dark.", self.shadow_lift)
+            self.exposure = QComboBox()
+            for key, name in EXPOSURES.items():
+                self.exposure.addItem(name, key)
+            rows.add("Exposure", "Makes the whole scene brighter or darker, not the interface.", self.exposure)
+            self.room_light = Toggle()
+            rows.add("Keep room light", "Rooms do not go dark as soon as their lamp leaves the view.", self.room_light)
+            self.indoor_haze = Toggle()
+            rows.add("Less haze in dark rooms", "Keeps a milky veil out of dark interiors and menus.", self.indoor_haze)
             self.reflections_hold = Toggle()
             rows.add("Hold reflections", "Keeps reflections to the light around them: no open-sky glow indoors.",
                      self.reflections_hold)
@@ -1620,13 +1677,15 @@ def run_window() -> int:
         # Settings <-> widgets.
         def toggles(self) -> list:
             return [self.fullscreen, self.ui_4k, self.fsr4, self.fsr4_lite, self.frame_generation, self.reflections_hold, self.ray_tracing,
-                    self.rt_off_shadows, self.sky_miss_skip, self.fg_vsync, self.tearing, *self.experiments.values(),
+                    self.rt_off_shadows, self.sky_miss_skip, self.room_light, self.indoor_haze, self.fg_vsync, self.tearing,
+                    *self.experiments.values(),
                     self.stats_overlay, self.hw_log,
                     self.keyboard_mouse, self.mouse_invert_y, self.music]
 
         def connect_changes(self) -> None:
             for w in (self.resolution, self.frame_cap, self.upscaler, self.fsr_quality, self.key_guide, self.stats_overlay_style,
-                      self.detail, self.shadows, self.card_reads, self.shader_cache):
+                      self.detail, self.shadows, self.card_reads, self.shader_cache,
+                      self.shadow_lift, self.exposure):
                 w.currentIndexChanged.connect(self.changed)
             for w in self.toggles():
                 w.toggled.connect(self.changed)
@@ -1645,8 +1704,11 @@ def run_window() -> int:
             self.rt_off_shadows.setChecked(s.rt_off_shadows)
             self.sky_miss_skip.setChecked(s.sky_miss_skip)
             self.tearing.setChecked(s.tearing)
+            self.room_light.setChecked(s.room_light)
+            self.indoor_haze.setChecked(s.indoor_haze)
             for w, value in ((self.detail, s.detail), (self.shadows, s.shadows), (self.card_reads, s.card_reads),
-                             (self.shader_cache, s.shader_cache)):
+                             (self.shader_cache, s.shader_cache), (self.shadow_lift, s.shadow_lift),
+                             (self.exposure, s.exposure)):
                 w.setCurrentIndex(max(0, w.findData(value)))
             for key, w in self.experiments.items():
                 w.setChecked(getattr(s, key))
@@ -1689,6 +1751,10 @@ def run_window() -> int:
             s.shadows = self.shadows.currentData()
             s.card_reads = self.card_reads.currentData()
             s.shader_cache = self.shader_cache.currentData()
+            s.shadow_lift = self.shadow_lift.currentData()
+            s.exposure = self.exposure.currentData()
+            s.room_light = self.room_light.isChecked()
+            s.indoor_haze = self.indoor_haze.isChecked()
             for key, w in self.experiments.items():
                 setattr(s, key, w.isChecked())
             s.ray_tracing = self.ray_tracing.isChecked()
@@ -2437,6 +2503,15 @@ def selftest() -> int:
         got = launch_env(Settings(upscaler="fsr", fsr_quality=name))["VICTORY_FFX_SCALE"]
         assert float(got) == scale and 0.333 <= scale <= 1.0, (name, got)
     assert not {"VICTORY_LOW_MEMORY", "VICTORY_SKIP_PIPELINES"} & set(older), older
+    light = {"VICTORY_SHADOW_LIFT", "VICTORY_EXPOSURE", "VICTORY_AMBIENT_HOLD", "VICTORY_AMBIENT_AIR_ROOM"}
+    assert not light & set(launch_env(Settings())), launch_env(Settings())
+    lit = launch_env(Settings(shadow_lift="0.06", exposure="-0.5", room_light=True, indoor_haze=True))
+    assert [lit[k] for k in sorted(light)] == ["1", "0.6", "-0.5", "0.06"], lit
+    assert list(SHADOW_LIFTS)[1:3] == ["0.03", "0.06"] and list(SHADOW_LIFTS)[-1] == "0.3", SHADOW_LIFTS
+    effects = launch_env(Settings(**{k: True for k, *_ in EXPERIMENTS}))
+    assert effects["VICTORY_MIP_BIAS"] == "-0.75" and all(effects[f"VICTORY_{k}"] == "1" for k in (
+        "NO_VIGNETTE", "NO_AIM_VIGNETTE", "NO_SCREEN_GRADIENT", "NO_SCREEN_OVERLAY", "NO_LENS_FLARE", "NO_DOF",
+        "SKIP_START", "LEGACY_MIN", "STREAM_ALIAS_REFRESH")), effects
     two = launch_env(Settings(low_memory_off=True, skip_effects=True))
     assert two["VICTORY_LOW_MEMORY"] == "0" and two["VICTORY_SKIP_PIPELINES"] == SKIPPED_EFFECTS, two
     can_fsr4 = lambda: True

@@ -368,6 +368,37 @@ pub(crate) fn specular() -> Option<(f32, f32)> {
     })
 }
 
+/// `VICTORY_AMBIENT_HOLD=<share>` (0 to 0.9; unset or 0: off): how much of
+/// a point's light comes from the room's slow mean instead of what is on
+/// screen now (0.2 without it), and the mean falls four times slower than it
+/// would. For rooms that go dark when their lamp leaves the view. Ported from
+/// Darner (671677d, trustno1-coder).
+fn room_hold() -> f32 {
+    static HOLD: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *HOLD.get_or_init(|| {
+        let share = parse_hold(&std::env::var("VICTORY_AMBIENT_HOLD").unwrap_or_default());
+        if share > 0.0 {
+            tracing::info!(share, "the stand-in holds the room's light (VICTORY_AMBIENT_HOLD)");
+        }
+        share
+    })
+}
+
+fn parse_hold(set: &str) -> f32 {
+    let share = set.trim().parse::<f32>().unwrap_or(0.0);
+    if share.is_finite() { share.clamp(0.0, 0.9) } else { 0.0 }
+}
+
+/// `VICTORY_AMBIENT_AIR_ROOM=1` (off unless set): the air near the camera is
+/// held to the lesser of the room's light and that of the surface seen in
+/// its direction, so that a room mean raised by a lamp, a menu or the
+/// outdoors cannot fill a dark interior with a milky veil. Ported from Darner
+/// (e27eaa6, Jesper-Andersson, from dheerajc8073's fork).
+fn air_room() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_AIR_ROOM").is_some_and(|v| v == "1"))
+}
+
 /// How the slow mean of the light around follows the frames
 /// (`VICTORY_AMBIENT_SETTLE=<time constant in ms>[,<jump factor>[,<fresh
 /// seconds>]]`; unset: 250,3; 0: 0.04 of the way a frame, as before, which is 25
@@ -687,6 +718,12 @@ RWStructuredBuffer<float4> points : register(u2);
 // what the title's resolve left, what was found and what was written.
 RWByteAddressBuffer stats : register(u3);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+// `VICTORY_AMBIENT_HOLD` ([`room_hold`]): the slow mean's share of a point's
+// light (0: 0.2).
+#ifndef ROOM_HOLD
+#define ROOM_HOLD 0.0
+#endif
+static const float MEAN_SHARE = ROOM_HOLD > 0.0 ? ROOM_HOLD : 0.2;
 // Where in `stats` (past the light probe's 16 bytes) the title's own light
 // is tallied, in how many octaves, where its median is, and where the scale
 // of the cells as they are now to the slow mean is (ReVIctory).
@@ -813,6 +850,8 @@ void mean() {
     // (`calm`) Rises are followed four times slower than falls: lights
     // coming into view do not pump the scene.
     float share = calm != 0 && a > b ? 1.0 - pow(1.0 - follow, 0.25) : follow;
+    // (`VICTORY_AMBIENT_HOLD`: falls are followed slower too.)
+    if (ROOM_HOLD > 0.0 && a < b) share = 1.0 - pow(1.0 - follow, 0.25);
     // Its fourth part: seconds since the light around last jumped (from
     // 0.001; 0: nothing kept yet).
     float age = was.a > 0.0 && !jumped ? was.a + dt : 0.001;
@@ -995,7 +1034,13 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     float far = float(at.z) / float(d);
     // (Nor less than a multiple of the title's own light, `anchor`: out of
     // doors the sky's, which the screen may not show.)
+#ifdef AIR_ROOM
+    float seen_luma = max(dot(seen_there, LUMA), 0.0);
+    float room = min(max(dot(cells[CELLS].rgb, LUMA), 0.0), seen_luma);
+    float cap = air * max(lerp(room, seen_luma, far), title_light());
+#else
     float cap = air * max(lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far), title_light());
+#endif
     float3 c = scattered[at];
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / has);
@@ -1144,7 +1189,7 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
     found = clamp(found, 0.1 * all, 3.0 * all);
     found = remembered(found, all, ray);
-    found = lerp(found, cells[CELLS].rgb, 0.2) * level;
+    found = lerp(found, cells[CELLS].rgb, MEAN_SHARE) * level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     // Cap specular firefly bursts from bright sun/lamp glints.
     float f_luma = dot(found, LUMA);
@@ -1218,7 +1263,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = remembered(found, all, n);
-    found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    found = lerp(found, cells[CELLS].rgb, MEAN_SHARE) * level * open;
     float3 was = unpack(light[p]);
     // Filter magenta, green, or electric-blue garbage probes left by uninitialized/corrupted memory on AMD.
     if (is_garbage_probe(was)) was = 0.0;
@@ -1304,7 +1349,10 @@ fn make(
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
         let code = crate::host::compile(
-            &format!("#define {part}\n#define FILTER_BLUE {filter_blue}\n{SOURCE}"),
+            &format!(
+                "#define {part}\n#define FILTER_BLUE {filter_blue}\n#define ROOM_HOLD {:?}\n{SOURCE}",
+                room_hold()
+            ),
             entry,
             s!("cs_5_1"),
         )?;
@@ -1332,7 +1380,10 @@ fn make(
     let typical = pipeline("TITLE", s!("typical"))?;
     let remember = pipeline("KEEP", s!("remember"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
-    let air = pipeline("AIR", s!("clear_air"))?;
+    let air = pipeline(
+        if air_room() { "AIR\n#define AIR_ROOM" } else { "AIR" },
+        s!("clear_air"),
+    )?;
     let hold = pipeline("HOLD", s!("hold"))?;
     let hold_f = pipeline("HOLDF", s!("hold_f"))?;
     let reflection = specular().and_then(|_| {
@@ -1587,6 +1638,22 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The passes with the room's light held and the dark room's air
+    /// (`VICTORY_AMBIENT_HOLD`, `VICTORY_AMBIENT_AIR_ROOM`) compile.
+    #[test]
+    fn the_asked_room_passes_compile() {
+        for (part, entry) in [
+            ("KEEP\n#define ROOM_HOLD 0.6", s!("mean")),
+            ("RAISE\n#define ROOM_HOLD 0.6", s!("raise")),
+            ("REFLECT\n#define ROOM_HOLD 0.6", s!("reflect_light")),
+            ("AIR\n#define AIR_ROOM", s!("clear_air")),
+        ] {
+            let source = format!("#define {part}\n#define FILTER_BLUE 0\n{SOURCE}");
+            crate::host::compile(&source, entry, s!("cs_5_1")).unwrap_or_else(|e| panic!("{part}: {e}"));
+        }
+        assert_eq!((parse_hold(""), parse_hold("0.6"), parse_hold("7"), parse_hold("NaN")), (0.0, 0.6, 0.9, 0.0));
+    }
 
     #[test]
     fn settings() {

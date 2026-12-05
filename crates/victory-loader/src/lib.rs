@@ -36,6 +36,8 @@ pub(crate) mod publish;
 pub mod range_allocator;
 pub mod resolution;
 pub mod resolve;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod vi_patch;
 #[cfg(windows)]
 mod stacks;
 #[cfg(windows)]

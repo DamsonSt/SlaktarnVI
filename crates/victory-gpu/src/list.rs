@@ -1872,6 +1872,9 @@ mod state {
         one_range: i32,
         depth: *const u64,
     ) {
+        // D3D12 takes eight targets at most: a count past that would size a
+        // list of that length here. (Darner e233b4d, as thin::targets does.)
+        let count = count.min(8);
         let handles: Vec<u64> = if one_range != 0 && !handles.is_null() {
             // SAFETY: the title passes the first handle.
             let first = unsafe { *handles };

@@ -2064,6 +2064,13 @@ pub fn host_bvh() -> bool {
     HOST_BVH.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// `VICTORY_LEGACY_MIN=1`: see [`Lower::legacy_mul`]. Read once; the shader
+/// cache keys on it.
+fn legacy_min() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var("VICTORY_LEGACY_MIN").is_ok_and(|v| v == "1"))
+}
+
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator that the host's shaders run on AMD RDNA hardware
@@ -6207,7 +6214,11 @@ impl<'a> Lower<'a> {
             if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
                 return m;
             }
-            let asked = match (fa, fb) {
+            // `VICTORY_LEGACY_MIN=1` (off): `min(|a|, |b|)` is tested for
+            // every pair, also where one factor is known finite: the form
+            // Mesa folds into one `v_mul_dx9_zero_f32`. (Darner 01c3f35,
+            // from lobomfz/VIctory-xmem#257 by Jojonobody2.)
+            let asked = match (fa && !legacy_min(), fb && !legacy_min()) {
                 (true, _) => a,
                 (_, true) => b,
                 _ => {

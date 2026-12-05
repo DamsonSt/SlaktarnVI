@@ -7479,6 +7479,9 @@ struct Presenter {
     meter: Meter,
     /// Composes a second presented plane over the first ([`crate::compose`]).
     composer: Option<crate::compose::Composer>,
+    /// Grades a frame of one plane ([`crate::compose::graded_view`]): its
+    /// own, as the interface may be scaled in the same slot.
+    grader: Option<crate::compose::Composer>,
     /// Draws the frame with black bars when the window is another shape
     /// ([`crate::pillarbox`]).
     scaler: Option<crate::pillarbox::Scaler>,
@@ -8105,6 +8108,7 @@ impl Host {
                 Ok(()) => {
                     if p.format != format {
                         p.composer = None;
+                        p.grader = None;
                     }
                     (p.width, p.height, p.format) = (back_width, back_height, format);
                     tracing::info!(
@@ -8132,6 +8136,14 @@ impl Host {
                     drop(presenter);
                     return self.present_planes(texture, state_u32, None, frame);
                 }
+            }
+        }
+        // A shadow lift or an exposure offset: a frame of one plane is drawn.
+        let graded = crate::compose::graded_view(&desc, format);
+        if graded.is_some() && p.grader.is_none() {
+            match crate::compose::Composer::new(self, format) {
+                Ok(c) => p.grader = Some(c),
+                Err(e) => tracing::warn!(error = %e, "the frame cannot be graded; copied"),
             }
         }
         let state = D3D12_RESOURCE_STATES(state_u32 as i32);
@@ -8282,6 +8294,51 @@ impl Host {
                 } else {
                     false
                 }
+            } else if let (Some(view), Some(grader)) = (graded, p.grader.as_mut()) {
+                let mut pre = Vec::with_capacity(2);
+                if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+                    pre.push(transition(
+                        texture,
+                        state,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    ));
+                }
+                pre.push(transition(
+                    &back,
+                    D3D12_RESOURCE_STATE_PRESENT,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                ));
+                list.ResourceBarrier(&pre);
+                let recorded = grader.record_graded(
+                    self,
+                    slot.map_or(0, |i| i + 1),
+                    list,
+                    (texture, view),
+                    &back,
+                    (back_width, back_height),
+                    fitted.map(|_| crate::pillarbox::fit((width, height), (back_width, back_height))),
+                );
+                if let Err(err) = recorded {
+                    copy.close();
+                    drop(back);
+                    tracing::warn!(%err, "could not draw the graded frame; not shown");
+                    return None;
+                }
+                let mut post = Vec::with_capacity(2);
+                if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+                    post.push(transition(
+                        texture,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        state,
+                    ));
+                }
+                post.push(transition(
+                    &back,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                ));
+                list.ResourceBarrier(&post);
+                true
             } else if let (Some((_, (view, target))), Some(scaler)) = (fitted, p.scaler.as_mut()) {
                 let mut pre = Vec::with_capacity(2);
                 if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
@@ -8618,6 +8675,7 @@ impl Host {
                 hwnd,
                 meter: Meter::new(),
                 composer: None,
+                grader: None,
                 scaler: None,
                 panel: panel::Panel::new(),
                 guide: guide::Boxes::default(),

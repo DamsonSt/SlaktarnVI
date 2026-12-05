@@ -3,6 +3,12 @@
 //! the title presents so on Series S.
 //!
 //! From the codec-d/cool_fox fork (641835a4, 581b0cb9).
+//!
+//! `VICTORY_SHADOW_LIFT=<0 to 0.3>` brightens the darkest pixels of the
+//! scene and `VICTORY_EXPOSURE=<-2 to 2, in stops>` makes it brighter or
+//! darker, both before the interface is put over it. A frame of one plane is
+//! then drawn instead of copied. Ported from Darner (tyr0nsur/Darner,
+//! 9cc0f3d and its GRAY SHADOW LIFT).
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -13,10 +19,18 @@ use windows::core::{PCSTR, s};
 use crate::host::Host;
 
 const SOURCE: &str = r#"
-#define RS "DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+#define RS "DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), RootConstants(num32BitConstants=2, b0, visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> over : register(t1);
 SamplerState smooth_ : register(s0);
+cbuffer Grade : register(b0) { float shadow_lift; float exposure; };
+// The scene as asked: its light scaled (gamma 2.2), then its darkest pixels
+// raised. Bright and saturated colours keep theirs. (0 and 1: as it is.)
+float3 graded(float3 c) {
+    if (exposure != 1.0) c = pow(pow(max(c, 0), 2.2) * exposure, 1.0 / 2.2);
+    float dark = saturate(1.0 - 2.0 * max(c.r, max(c.g, c.b)));
+    return c + shadow_lift * dark * dark;
+}
 struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
 [RootSignature(RS)]
 V vs(uint id : SV_VertexID) {
@@ -29,19 +43,78 @@ V vs(uint id : SV_VertexID) {
 float4 ps(V v) : SV_Target {
     float4 s = scene.SampleLevel(smooth_, v.uv, 0);
     float4 o = over.SampleLevel(smooth_, v.uv, 0);
-    return float4(saturate(o.rgb + s.rgb * (1 - saturate(o.a))), 1);
+    return float4(saturate(o.rgb + graded(s.rgb) * (1 - saturate(o.a))), 1);
 }
 // The second plane alone, scaled (its colour stays multiplied by its alpha).
 [RootSignature(RS)]
 float4 alone(V v) : SV_Target {
     return saturate(over.SampleLevel(smooth_, v.uv, 0));
 }
+// The scene alone, graded.
+[RootSignature(RS)]
+float4 single(V v) : SV_Target {
+    float4 s = scene.SampleLevel(smooth_, v.uv, 0);
+    return float4(saturate(graded(s.rgb)), s.a);
+}
 "#;
+
+/// The shadow lift `VICTORY_SHADOW_LIFT` asks for: 0 (also unset) to 0.3.
+fn parse_lift(value: Option<&str>) -> f32 {
+    parse_number(value).clamp(0.0, 0.3)
+}
+
+/// The factor on linear light `VICTORY_EXPOSURE` asks for: an offset in
+/// stops, -2 to 2; unset is 1.
+fn parse_exposure(value: Option<&str>) -> f32 {
+    parse_number(value).clamp(-2.0, 2.0).exp2()
+}
+
+fn parse_number(value: Option<&str>) -> f32 {
+    value
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
+}
+
+/// `[shadow lift, factor on light]` as asked (read once).
+fn grade() -> [f32; 2] {
+    static GRADE: std::sync::OnceLock<[f32; 2]> = std::sync::OnceLock::new();
+    *GRADE.get_or_init(|| {
+        let var = |name: &str| std::env::var(name).ok();
+        let grade = [
+            parse_lift(var("VICTORY_SHADOW_LIFT").as_deref()),
+            parse_exposure(var("VICTORY_EXPOSURE").as_deref()),
+        ];
+        if grade != [0.0, 1.0] {
+            tracing::info!(
+                shadow_lift = grade[0],
+                light = grade[1],
+                "the scene is graded before the interface (VICTORY_SHADOW_LIFT, VICTORY_EXPOSURE)"
+            );
+        }
+        grade
+    })
+}
+
+/// The view a frame of one plane is graded through into a swap chain of
+/// `back`; `None` if nothing was asked, or the frame is not stored as the
+/// display shows it in 8 bits (it is then copied as before).
+pub(crate) fn graded_view(desc: &D3D12_RESOURCE_DESC, back: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+    if grade() == [0.0, 1.0] {
+        return None;
+    }
+    view(desc).filter(|v| {
+        *v == back && matches!(*v, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM)
+    })
+}
 
 pub(crate) struct Composer {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
     alone: ID3D12PipelineState,
+    single: ID3D12PipelineState,
+    /// [`grade`].
+    grade: [f32; 2],
     views: Vec<ID3D12DescriptorHeap>,
     step: u32,
 }
@@ -74,6 +147,7 @@ fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
 
 impl Composer {
     pub(crate) fn new(host: &Host, format: DXGI_FORMAT) -> windows::core::Result<Self> {
+        let single = compile(s!("single"), s!("ps_5_1"))?;
         let (vs, ps, alone) = (
             compile(s!("vs"), s!("vs_5_1"))?,
             compile(s!("ps"), s!("ps_5_1"))?,
@@ -114,10 +188,14 @@ impl Composer {
             let pso = device.CreateGraphicsPipelineState(&desc)?;
             desc.PS = code(&alone);
             let alone = device.CreateGraphicsPipelineState(&desc)?;
+            desc.PS = code(&single);
+            let single = device.CreateGraphicsPipelineState(&desc)?;
             Ok(Composer {
                 root,
                 pso,
                 alone,
+                single,
+                grade: grade(),
                 views: Vec::new(),
                 step: device
                     .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
@@ -174,6 +252,24 @@ impl Composer {
     ) -> windows::core::Result<()> {
         let pso = self.alone.clone();
         self.draw(host, slot, list, [over, over], to, size, None, &pso)
+    }
+
+    /// `scene` alone, graded, over `back` of `size`, or into the box `inside`
+    /// of it as [`Composer::record_inside`] does. In one slot only one of
+    /// these records.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_graded(
+        &mut self,
+        host: &Host,
+        slot: usize,
+        list: &ID3D12GraphicsCommandList,
+        scene: (&ID3D12Resource, DXGI_FORMAT),
+        back: &ID3D12Resource,
+        size: (u32, u32),
+        inside: Option<(u32, u32, u32, u32)>,
+    ) -> windows::core::Result<()> {
+        let pso = self.single.clone();
+        self.draw(host, slot, list, [scene, scene], back, size, inside, &pso)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -236,6 +332,7 @@ impl Composer {
             list.SetGraphicsRootSignature(&self.root);
             list.SetPipelineState(pso);
             list.SetGraphicsRootDescriptorTable(0, gpu);
+            list.SetGraphicsRoot32BitConstants(1, 2, self.grade.as_ptr().cast(), 0);
             list.IASetPrimitiveTopology(
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             );
@@ -488,6 +585,96 @@ mod tests {
         }
     }
 
+    /// A graded frame of one plane: dark texels are raised, bright ones and
+    /// the factor of one leave theirs.
+    #[test]
+    fn grades_a_single_plane_on_gpu() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipping graded frame: no D3D12 device");
+            return;
+        };
+        let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let mut compositor = Composer::new(host, format).unwrap();
+        compositor.grade = [0.2, 1.0];
+        let list = host.new_list().unwrap();
+        let texture = || -> ID3D12Resource {
+            let mut resource = None;
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 2,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..Default::default()
+            };
+            // SAFETY: plain creation on our device.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_DEFAULT,
+                            ..Default::default()
+                        },
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        None,
+                        &mut resource,
+                    )
+                    .unwrap()
+            };
+            resource.unwrap()
+        };
+        let (scene, output) = (texture(), texture());
+        let target = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        let cmds = &list.list;
+        // SAFETY: an open list and live textures in the states given.
+        unsafe {
+            let rtv = host.rtv(Some(&scene), None);
+            for (i, v) in [0.0f32, 0.8].into_iter().enumerate() {
+                let rect = windows::Win32::Foundation::RECT {
+                    left: i as i32,
+                    right: i as i32 + 1,
+                    top: 0,
+                    bottom: 1,
+                };
+                cmds.ClearRenderTargetView(rtv, &[v, v, v, 1.0], Some(&[rect]));
+            }
+            cmds.ResourceBarrier(&[crate::host::transition(
+                &scene,
+                target,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            )]);
+            compositor
+                .record_graded(host, 0, cmds, (&scene, format), &output, (2, 1), None)
+                .unwrap();
+            cmds.ResourceBarrier(&[crate::host::transition(
+                &output,
+                target,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            let (buffer, footprint) =
+                crate::capture::read_back(&host.device, cmds, &output).unwrap();
+            list.close();
+            host.execute(&[&list]);
+            host.device.GetDeviceRemovedReason().unwrap();
+            let mut mapped = std::ptr::null_mut();
+            buffer.Map(0, None, Some(&mut mapped)).unwrap();
+            let start = mapped.cast::<u8>().add(footprint.Offset as usize);
+            let pixels: [u8; 8] = std::slice::from_raw_parts(start, 8).try_into().unwrap();
+            buffer.Unmap(0, None);
+            for (actual, expected) in pixels.iter().zip([51u8, 51, 51, 255, 204, 204, 204, 255]) {
+                assert!(actual.abs_diff(expected) <= 1, "unexpected {pixels:?}");
+            }
+        }
+    }
+
     /// The interface plane alone, brought to another size: its colours and
     /// its alpha as they are, and between its texels what lies between.
     #[test]
@@ -585,5 +772,23 @@ mod tests {
                 assert!(actual.abs_diff(expected) <= 1, "unexpected {pixels:?}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod grade_tests {
+    use super::*;
+
+    #[test]
+    fn the_asked_grade_is_parsed_and_bounded() {
+        for off in [None, Some(""), Some("abc"), Some("NaN"), Some("inf")] {
+            assert_eq!((parse_lift(off), parse_exposure(off)), (0.0, 1.0), "{off:?}");
+        }
+        assert_eq!(parse_lift(Some(" 0.06 ")), 0.06);
+        assert_eq!(parse_lift(Some("-1")), 0.0);
+        assert_eq!(parse_lift(Some("9")), 0.3);
+        assert_eq!(parse_exposure(Some("+1")), 2.0);
+        assert_eq!(parse_exposure(Some("-1")), 0.5);
+        assert_eq!(parse_exposure(Some("9")), 4.0);
     }
 }

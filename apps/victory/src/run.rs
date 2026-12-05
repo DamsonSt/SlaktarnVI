@@ -335,6 +335,31 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::detail::apply_asked(image.base(), size) };
     }
+    // No vignette when aiming or moving fast (VICTORY_NO_AIM_VIGNETTE=1), no
+    // lens flare (VICTORY_NO_LENS_FLARE=1).
+    #[cfg(windows)]
+    if execute {
+        use victory_loader::vi_patch::{Patched, apply_aim_vignette, apply_lens_flare};
+        let size = image.info().size_of_image as usize;
+        type Apply = unsafe fn(usize, usize) -> Patched;
+        let asked: [(&str, &str, Apply); 2] = [
+            ("VICTORY_NO_AIM_VIGNETTE", "no vignette when aiming or moving fast", apply_aim_vignette),
+            ("VICTORY_NO_LENS_FLARE", "no lens flare", apply_lens_flare),
+        ];
+        for (name, what, apply) in asked {
+            if std::env::var(name).as_deref() != Ok("1") {
+                continue;
+            }
+            // SAFETY: the image stays mapped, and nothing of it has run yet.
+            match unsafe { apply(image.base(), size) } {
+                Patched::Done => println!("title patch    {what} ({name}=1)"),
+                Patched::Differs => println!(
+                    "title patch    {name} left out: the title's bytes are not the ones expected (another build?)"
+                ),
+                Patched::Failed(why) => println!("title patch    {name} left out: {why}"),
+            }
+        }
+    }
     // The title's 16-bit range allocator: serialize +0xbc0380 and reject
     // 0xffff in is_free_node (+0xad52e2). The long-session hang that ends at
     // the title's watchdog (+0x2215c35) and the -1 link crash (+0xad533c,

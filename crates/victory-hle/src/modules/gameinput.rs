@@ -519,6 +519,45 @@ fn fallback_for(keys: &[KeyState], pc_style: bool) -> PadState {
     }
 }
 
+/// `VICTORY_SKIP_START=1` (off unless set): the title's start screen, where
+/// it waits for A before it loads anything, is answered for the player: A is
+/// held for [`start_press::HELD`] once every [`start_press::EVERY`] on the
+/// title's pad, from the first poll until the world is first shown. (Darner
+/// 4016bed, IridiumLotus.)
+mod start_press {
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+
+    /// One press in every period of this length.
+    pub(super) const EVERY: Duration = Duration::from_secs(2);
+    /// How long each press is held: the end of each period, so the first
+    /// poll is never a button already down.
+    pub(super) const HELD: Duration = Duration::from_millis(200);
+
+    /// Whether A is down `since` the first poll.
+    pub(super) fn down(since: Duration, world_shown: bool) -> bool {
+        !world_shown && since.as_millis() % EVERY.as_millis() >= (EVERY - HELD).as_millis()
+    }
+
+    /// Whether this poll presses A.
+    pub(super) fn now() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        static START: OnceLock<Instant> = OnceLock::new();
+        let asked = *ON.get_or_init(|| {
+            let on = std::env::var_os("VICTORY_SKIP_START").is_some_and(|v| v == "1");
+            if on {
+                tracing::info!("the start screen is answered: A every 2 s until the world is shown (VICTORY_SKIP_START=1)");
+            }
+            on
+        });
+        #[cfg(windows)]
+        let shown = victory_gpu::world_shown();
+        #[cfg(not(windows))]
+        let shown = false;
+        asked && down(START.get_or_init(Instant::now).elapsed(), shown)
+    }
+}
+
 /// Two pads as one: buttons of both, and of each axis and trigger the one
 /// pushed further.
 fn merged(a: PadState, b: PadState) -> PadState {
@@ -1058,6 +1097,11 @@ impl State {
             self.steer
                 .smooth(merged(fallback(&keys), mouse), now, key_steer_ms())
         });
+        let stand_in = if start_press::now() {
+            merged(stand_in, PadState { buttons: A, ..Default::default() })
+        } else {
+            stand_in
+        };
         if one_pad {
             let pad = pads.into_iter().flatten().fold(stand_in, merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
@@ -2612,6 +2656,18 @@ mod tests {
         let rest = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
         assert_eq!(pad(rest), PadState::default());
         release(rest);
+    }
+
+    #[test]
+    fn the_start_screen_press_is_a_pulse_until_the_world() {
+        use super::start_press::{EVERY, HELD, down};
+        let ms = std::time::Duration::from_millis;
+        assert!(!down(ms(0), false));
+        assert!(!down(EVERY - HELD - ms(1), false));
+        assert!(down(EVERY - HELD, false));
+        assert!(down(EVERY - ms(1), false));
+        assert!(!down(EVERY, false));
+        assert!(!down(EVERY - ms(1), true));
     }
 
     #[test]

@@ -103,6 +103,7 @@ mod probe_tests;
 mod raw_load_tests;
 pub mod loop_probe;
 pub mod ray_probe;
+mod postfx;
 mod rect;
 mod sampler;
 mod shader;
@@ -135,6 +136,7 @@ pub use node_probe::{
     NODE_PROBE_ADDRESS, NODE_PROBE_BYTES, NODE_PROBE_FOUND, NODE_PROBE_RESULT, node_probe,
     node_probe_node,
 };
+pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
 pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;
 pub use shader::{
@@ -528,7 +530,7 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         .part(FourCC::DXIL)
         .or(c.part(FourCC::ACCC))
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let native = crate::native_programs(dxil.data)?
+    let mut native = crate::native_programs(dxil.data)?
         .into_iter()
         .find(|p| {
             matches!(
@@ -540,6 +542,7 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
+    postfx::apply(&mut native);
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').

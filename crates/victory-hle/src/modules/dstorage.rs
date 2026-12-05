@@ -1544,6 +1544,7 @@ fn into_destination(
         // Again now that the bytes are there: a texture looked at in between
         // was uploaded without them (`xmem::pages_written`).
         victory_gpu::stream_completed(request.destination as usize, n);
+        victory_gpu::stream_aliases(request.destination as usize, n);
         return Ok(());
     }
     let offset = (request.page_offset & 0xffff) as usize;
@@ -1601,6 +1602,7 @@ fn into_bound(
         }
     };
     victory_gpu::stream_completed(at, n);
+    victory_gpu::stream_aliases(at, n);
     Ok(())
 }
 

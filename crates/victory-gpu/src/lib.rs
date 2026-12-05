@@ -58,6 +58,8 @@ pub(crate) mod list;
 mod material_demand;
 #[cfg(windows)]
 mod memory;
+#[cfg(windows)]
+mod mip_bias;
 pub mod object;
 #[cfg(windows)]
 mod pillarbox;
@@ -139,6 +141,24 @@ pub fn frame_phase() -> u32 {
     copystat::phase()
 }
 
+static WORLD_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a frame of 500 draws or more has been presented: the world, past
+/// the menus and loading screens.
+pub fn world_shown() -> bool {
+    WORLD_SHOWN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// At a present: the draws run on the host so far.
+#[cfg(windows)]
+pub(crate) fn world_frame(drawn: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if drawn.saturating_sub(LAST.swap(drawn, Relaxed)) >= 500 {
+        WORLD_SHOWN.store(true, Relaxed);
+    }
+}
+
 /// Frames the title has begun (its frame waits that ended), for logs.
 pub fn frames_begun() -> u64 {
     frame::current()
@@ -154,7 +174,7 @@ pub use inplace::{
 };
 #[cfg(windows)]
 pub use watch::{
-    Remapping, kernel_writing, reading as kernel_will_read, stream_completed,
+    Remapping, kernel_writing, reading as kernel_will_read, stream_aliases, stream_completed,
     title_memory_allocated, title_memory_freed, title_memory_remapped, title_memory_remapping,
     title_memory_unmapping, writing as kernel_will_write,
 };

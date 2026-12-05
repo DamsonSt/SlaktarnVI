@@ -129,7 +129,7 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"record ranges carried\0");
         }
         // Newer switches: in the key only when set, so caches made without them keep theirs.
-        for name in ["VICTORY_HDR_CLAMP"] {
+        for name in ["VICTORY_HDR_CLAMP", "VICTORY_LEGACY_MIN"] {
             if let Some(value) = std::env::var_os(name) {
                 bytes.extend_from_slice(name.as_bytes());
                 bytes.push(b'=');
@@ -162,6 +162,51 @@ fn build() -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
+/// The PostFX effects left out of the translations: `VICTORY_NO_VIGNETTE=1`,
+/// `VICTORY_NO_SCREEN_OVERLAY=1`, `VICTORY_NO_SCREEN_GRADIENT=1`,
+/// `VICTORY_NO_DOF=1` (`victory_shader::emit::Strips`).
+fn postfx_asked() -> victory_shader::emit::Strips {
+    static ASKED: OnceLock<victory_shader::emit::Strips> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let on = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
+        let asked = victory_shader::emit::Strips {
+            vignette: on("VICTORY_NO_VIGNETTE"),
+            overlay: on("VICTORY_NO_SCREEN_OVERLAY"),
+            gradient: on("VICTORY_NO_SCREEN_GRADIENT"),
+            dof: on("VICTORY_NO_DOF"),
+        };
+        if asked.any() {
+            tracing::info!(?asked, "PostFX effects are left out");
+        }
+        asked
+    })
+}
+
+/// The build a program translated without some of its effects is cached
+/// under: apart from the plain one, which stays as it was. No other
+/// shader's key changes.
+fn postfx_key(build: [u8; 32], strips: victory_shader::emit::Strips) -> [u8; 32] {
+    if !strips.any() {
+        return build;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&build);
+    hasher.update(b"postfx strips");
+    hasher.update(&[strips.vignette, strips.overlay, strips.gradient, strips.dof].map(u8::from));
+    *hasher.finalize().as_bytes()
+}
+
+/// `container` translated, without the effects asked to be left out.
+fn translated(container: &[u8]) -> Result<HostShader, String> {
+    let strips = victory_shader::emit::postfx_strips_for(container, postfx_asked());
+    if strips.any() {
+        tracing::info!(?strips, "a program translated without PostFX effects");
+    }
+    victory_shader::emit::with_postfx_strips(strips, || {
+        victory_shader::emit::translate(container).map_err(|e| e.to_string())
+    })
+}
+
 /// What tells one set of translations from another ([`build`]).
 pub(crate) fn translation() -> [u8; 32] {
     build()
@@ -174,7 +219,7 @@ pub(crate) fn translation() -> [u8; 32] {
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
     let _ = crate::host::host();
     let misses = MISSES.load(Ordering::Relaxed);
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = translated;
     match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate)?,
         None => translate(container)?,
@@ -186,7 +231,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = translated;
     match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate),
         None => translate(container),
@@ -218,6 +263,8 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
 }
 
 fn shader_input(build: &[u8; 32], container: &[u8]) -> Vec<u8> {
+    let strips = victory_shader::emit::postfx_strips_for(container, postfx_asked());
+    let build = &postfx_key(*build, strips);
     let mut key = *build;
     if victory_shader::emit::shadow_mask::applies_to(container) {
         key = blake3::derive_key(victory_shader::emit::shadow_mask::REVISION, build);
