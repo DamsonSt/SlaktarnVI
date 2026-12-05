@@ -492,8 +492,11 @@ SHADOWS: dict[str, tuple[str, dict[str, str]]] = {
                           "GRASS_SHADOWS": "0", "SHADOW_EXTRAS": "0"}),
 }
 CARD_READS = {"auto": "Automatic", "1": "By the card", "0": "By the processor"}
-# The shaders of the heat haze and of a decal memory tidy-up, as VICTORY_SKIP_PIPELINES names them.
-SKIPPED_EFFECTS = "02384a60fda6f2d0,731a39171b568298"
+# The most disk the graphics driver's shader cache may take (MESA_SHADER_CACHE_MAX_SIZE); 1 GB is Mesa's own.
+CACHE_LIMITS = {"1G": "1 GB (default)", "2G": "2 GB", "4G": "4 GB", "8G": "8 GB"}
+# The shader of the heat haze, as VICTORY_SKIP_PIPELINES names it. (Not the decal memory tidy-up,
+# 02384a60fda6f2d0: the title counts on its moves, and without them textures can show other data.)
+SKIPPED_EFFECTS = "731a39171b568298"
 # Experimental speed switches, off unless chosen: the setting, its VICTORY_ names (set to 1, or to the
 # value after "="), its title and text.
 EXPERIMENTS: tuple[tuple[str, tuple[str, ...], str, str], ...] = (
@@ -513,7 +516,7 @@ EXPERIMENTS: tuple[tuple[str, tuple[str, ...], str, str], ...] = (
      "Reaches the title's memory below 4 GB through copies, not in place. Faster on one RX 6700 XT; not "
      "measured on other cards."),
     ("skip_effects", (f"SKIP_PIPELINES={SKIPPED_EFFECTS}",), "Leave out heat haze",
-     "Skips the heat haze and a tidy-up of decal memory. A little faster; decals may suffer in long play."),
+     "Skips the heat haze. Perhaps a little faster."),
 )
 
 
@@ -537,6 +540,7 @@ class Settings:
     detail: str = "game"  # DETAIL
     shadows: str = "game"  # SHADOWS
     card_reads: str = "auto"  # CARD_READS: how title memory on the card is read
+    shader_cache: str = "1G"  # CACHE_LIMITS
     late_fence: bool = False  # EXPERIMENTS
     parts_one_call: bool = False
     keep_host_buffers: bool = False
@@ -577,7 +581,7 @@ class Settings:
         s = Settings(**{k: v for k, v in data.items() if k in known})
         # Choices that are no more (a frame cap that was taken out) are the usual ones again, and a
         # preset is what it is now, not what it was when it was chosen.
-        for name, choices in (("frame_cap", FRAME_CAPS), ("fsr_quality", FSR_QUALITY)):
+        for name, choices in (("frame_cap", FRAME_CAPS), ("fsr_quality", FSR_QUALITY), ("shader_cache", CACHE_LIMITS)):
             if getattr(s, name) not in dict(choices):
                 setattr(s, name, getattr(Settings(), name))
         if s.resolution not in RESOLUTIONS:
@@ -738,6 +742,7 @@ def launch_env(s: Settings) -> dict[str, str]:
         env.update({f"VICTORY_{k}": v for k, v in table.get(chosen, ("", {}))[1].items()})
     if s.card_reads in ("0", "1"):
         env["VICTORY_CARD_PULL"] = s.card_reads
+    env["MESA_SHADER_CACHE_MAX_SIZE"] = s.shader_cache
     for name, switches, _, _ in EXPERIMENTS:
         if getattr(s, name):
             for switch in switches:
@@ -1419,6 +1424,11 @@ def run_window() -> int:
                 self.card_reads.addItem(name, key)
             rows.add("Reading video memory", "Automatic lets the card copy only where the processor reads it slowly.",
                      self.card_reads)
+            self.shader_cache = QComboBox()
+            for key, name in CACHE_LIMITS.items():
+                self.shader_cache.addItem(name, key)
+            rows.add("Shader cache size", "The most disk space the graphics driver keeps compiled shaders in. "
+                     "It takes no video memory or RAM.", self.shader_cache)
             rows = group(v, "Experimental speed switches")
             self.experiments = {}
             for key, _, title, text in EXPERIMENTS:
@@ -1616,7 +1626,7 @@ def run_window() -> int:
 
         def connect_changes(self) -> None:
             for w in (self.resolution, self.frame_cap, self.upscaler, self.fsr_quality, self.key_guide, self.stats_overlay_style,
-                      self.detail, self.shadows, self.card_reads):
+                      self.detail, self.shadows, self.card_reads, self.shader_cache):
                 w.currentIndexChanged.connect(self.changed)
             for w in self.toggles():
                 w.toggled.connect(self.changed)
@@ -1635,7 +1645,8 @@ def run_window() -> int:
             self.rt_off_shadows.setChecked(s.rt_off_shadows)
             self.sky_miss_skip.setChecked(s.sky_miss_skip)
             self.tearing.setChecked(s.tearing)
-            for w, value in ((self.detail, s.detail), (self.shadows, s.shadows), (self.card_reads, s.card_reads)):
+            for w, value in ((self.detail, s.detail), (self.shadows, s.shadows), (self.card_reads, s.card_reads),
+                             (self.shader_cache, s.shader_cache)):
                 w.setCurrentIndex(max(0, w.findData(value)))
             for key, w in self.experiments.items():
                 w.setChecked(getattr(s, key))
@@ -1677,6 +1688,7 @@ def run_window() -> int:
             s.detail = self.detail.currentData()
             s.shadows = self.shadows.currentData()
             s.card_reads = self.card_reads.currentData()
+            s.shader_cache = self.shader_cache.currentData()
             for key, w in self.experiments.items():
                 setattr(s, key, w.isChecked())
             s.ray_tracing = self.ray_tracing.isChecked()
@@ -2247,6 +2259,8 @@ def selftest() -> int:
     env = launch_env(s)
     assert env["VICTORY_FULLSCREEN"] == "1" and env["VICTORY_PILLARBOX"] == "1", env
     plain = launch_env(Settings())
+    assert plain["MESA_SHADER_CACHE_MAX_SIZE"] == "1G", plain
+    assert launch_env(Settings(shader_cache="4G"))["MESA_SHADER_CACHE_MAX_SIZE"] == "4G"
     assert plain["VICTORY_FULLSCREEN"] == "0" and plain["VICTORY_PILLARBOX"] == "0", plain
     assert launch_env(Settings(fullscreen=True))["VICTORY_FULLSCREEN"] == "1"
     assert env["VICTORY_OUTPUT"] == "2560x1440" and env["VICTORY_FRAME_INTERVAL_MS"] == "16.667", env

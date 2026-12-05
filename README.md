@@ -559,6 +559,7 @@ What the launcher sets, for runs without it. Any of these in the environment win
 | `VICTORY_CARD_POOL=0` | Small card buffers each in memory of their own again |
 | `VICTORY_CARD_KEPT_MB=11264` | Card memory kept from title memory, in MiB (default 12288, least 6144). Less gives the title more room and everything else less. Not measured |
 | `VICTORY_VRAM_HEADROOM_MB=1536` | Card memory never counted as the program's, whatever budget the system reports (unset: 1536, a tenth of cards under 15 GB; 0: none). `VICTORY_VRAM_BUDGET_MB` overrides it |
+| `MESA_SHADER_CACHE_MAX_SIZE=1G` | Disk space for the driver's shader cache (the launcher: Shader cache size; 1 GB unless chosen) |
 | `VICTORY_FSR4_MODEL=lite` | FSR 4's Lite model from AMD's upscaler DLL on a card it is not offered to, such as desktop RDNA 2 (the launcher: FSR 4 Lite). The loaded copy of the DLL is changed in memory, and only the known build. Experimental; costs more than FSR 3.1 |
 | `VICTORY_LOW_MEMORY=0` | Title memory below 4 GiB is reached through copies, not in place (the launcher: Copy low memory) |
 | `VICTORY_SKIP_PIPELINES=<hashes>` | Draws and dispatches of these shaders are left out; the log says which of them the title has (the launcher: Leave out heat haze) |

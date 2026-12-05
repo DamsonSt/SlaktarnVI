@@ -37,8 +37,8 @@ export VK_DRIVER_FILES="$icd"
 # (Steam's and the user's own layers cannot be on this driver's side of the fence; lsfg has its own switch.)
 export DISABLE_LSFGVK="${DISABLE_LSFGVK:-1}"
 export MESA_SHADER_CACHE_DIR="${MESA_SHADER_CACHE_DIR:-$VALHALLA_HOME/mesa-cache}"
-# (On disk. Mesa's own limit is 1 GB, which the title's pipelines fill.)
-export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-4G}"
+# (On disk; 1 GB is Mesa's own limit. The launcher: Shader cache size.)
+export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-1G}"
 export GLIBC_TUNABLES="${GLIBC_TUNABLES:-glibc.pthread.rseq=0}"
 mkdir -p "$MESA_SHADER_CACHE_DIR"
 
