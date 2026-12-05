@@ -20,6 +20,8 @@ const ALLOWED_EXTENSIONS: &[&str] = &[
     // Drawings for the README, written by hand: text, and the checks below keep
     // pictures embedded in them (long base64 runs) out.
     "svg",
+    // The launcher's menu entry (freedesktop .desktop): a few lines of text.
+    "desktop",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",

@@ -128,6 +128,15 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::records_carry_ranges() {
             bytes.extend_from_slice(b"record ranges carried\0");
         }
+        // Newer switches: in the key only when set, so caches made without them keep theirs.
+        for name in ["VICTORY_HDR_CLAMP"] {
+            if let Some(value) = std::env::var_os(name) {
+                bytes.extend_from_slice(name.as_bytes());
+                bytes.push(b'=');
+                bytes.extend_from_slice(value.as_encoded_bytes());
+                bytes.push(0);
+            }
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         if victory_shader::emit::uniform_guest_loads() {

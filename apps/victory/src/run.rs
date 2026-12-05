@@ -90,7 +90,14 @@ pub fn run(
     let hash = prepared.original_hash.to_hex();
     match victory_game::identify(&hash) {
         Some(build) => println!("build          {} ({hash})", build.label),
-        None => println!("build          unknown ({hash})"),
+        None => {
+            println!("build          unknown ({hash})");
+            // Issue #46 of the public repository: another build's places differ, so the fixes made
+            // at fixed places of the image are left out, and such a run ended at the start.
+            tracing::warn!(%hash, "this is not the title's build 1.0.2.1 that this program is made for: \
+                its fixes at fixed places are left out and it may not start; use the 1.0.2.1 executable");
+            eprintln!("VIctory: this executable is not build 1.0.2.1 (blake3 {hash}); expect problems");
+        }
     }
 
     let images = cfg.cache_subdir("images")?;
@@ -327,6 +334,16 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::detail::apply_asked(image.base(), size) };
+    }
+    // The title's 16-bit range allocator: serialize +0xbc0380 and reject
+    // 0xffff in is_free_node (+0xad52e2). The long-session hang that ends at
+    // the title's watchdog (+0x2215c35) and the -1 link crash (+0xad533c,
+    // +0x2626911). From lobomfz/VIctory-xmem#466 (a8df01c) by vMohammad24.
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::range_allocator::apply(image.base(), size) };
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");

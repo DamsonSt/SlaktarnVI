@@ -6175,7 +6175,16 @@ impl<'a> Lower<'a> {
         let zero = self.s.m.i32(0);
         let r = self.s.m.select(c, inf, big, bits);
         let r = self.s.m.select(c, nan, zero, r);
-        self.as_float(r)
+        let r = self.as_float(r);
+        if strict && hdr_clamp() {
+            // A finite value past 65504 becomes an infinity in a 16-bit float target, which
+            // tone mapping turns into glitter or black blobs: held to the console's ±65024.
+            let min = self.s.m.f32((-HDR_MAX).to_bits());
+            let max = self.s.m.f32(HDR_MAX.to_bits());
+            let r = self.binary(35, r, min); // FMax
+            return self.binary(36, r, max); // FMin
+        }
+        r
     }
 
     /// `0 × anything = 0`, as in D3D9. As on RDNA2, a denormal operand counts
@@ -21527,4 +21536,16 @@ mod tests {
         ];
         lower_cs(CNDMASK_SCALAR_CONST, [64, 1, 1], false).unwrap();
     }
+}
+
+/// The console's largest pixel output magnitude ([`hdr_clamp`]).
+const HDR_MAX: f32 = 65024.0;
+
+/// `VICTORY_HDR_CLAMP=1` (off unless set to anything but `0`): a pixel program's float colour
+/// outputs are also held to the console's ±65024, so no finite value overflows a 16-bit float
+/// target ([`Lower::nan_guard`], strict). From ReTerryDavis/ReVIctory b85c30b0 (VICTORY_HDR_CLAMP),
+/// itself from MiniVI's `emit/hdr.rs`; GPL-3.0.
+pub fn hdr_clamp() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_HDR_CLAMP").is_some_and(|v| v != "0"))
 }

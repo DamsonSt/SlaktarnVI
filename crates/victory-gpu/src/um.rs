@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress, LoadLibraryA};
 use windows_sys::Win32::System::Memory as mem;
 
 use crate::inplace::Placed;
@@ -1111,11 +1111,24 @@ fn card_reaches(state: &State) {
 /// Title memory is the card's memory or the title does not run.
 pub fn require() {
     if get().is_none() {
-        tracing::error!(
-            "unified memory is not there: this needs an AMD card with resizable BAR on and the RADV that setup.sh builds"
-        );
+        if !under_wine() {
+            // (Windows' own drivers do not give a card address the program can choose: issue #53.)
+            tracing::error!(
+                "unified memory is not there: Windows is not supported; this needs Linux with an AMD card, resizable BAR on, and the RADV and Proton that install.sh builds"
+            );
+        } else {
+            tracing::error!(
+                "unified memory is not there: this needs an AMD card with resizable BAR on and the RADV that setup.sh builds"
+            );
+        }
         std::process::exit(1);
     }
+}
+
+/// Wine's ntdll has `wine_get_version`; Windows' has not.
+fn under_wine() -> bool {
+    let ntdll = unsafe { GetModuleHandleA(c"ntdll.dll".as_ptr().cast()) };
+    !ntdll.is_null() && unsafe { GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()) }.is_some()
 }
 
 pub fn pool(bytes: u64, combined: bool, paged: bool) -> Option<(u32, usize)> {

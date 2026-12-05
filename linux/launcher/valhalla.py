@@ -550,7 +550,6 @@ class Settings:
     ray_tracing: bool = False  # experimental, about a third slower
     stats_overlay: bool = True
     stats_overlay_style: str = "full"
-    skip_intro: bool = True
     hw_log: bool = True
     keyboard_mouse: bool = True  # keyboard and mouse as the game's pad
     mouse_sens: float = 1.0
@@ -599,19 +598,19 @@ PRESETS: dict[str, dict] = {
     "Low": dict(resolution="1920x1080", upscaler="fsr", fsr_quality="Performance", fsr4=True,
                 frame_generation=False, frame_cap="30 fps",
                 ray_tracing=False, reflections_hold=True, ambient=0.8,
-                stats_overlay=True, skip_intro=True, fullscreen=True),
+                stats_overlay=True, fullscreen=True),
     "Medium": dict(resolution="1920x1080", upscaler="fsr", fsr_quality="Quality", fsr4=True,
                    frame_generation=False, frame_cap="60 fps",
                    ray_tracing=False, reflections_hold=True, ambient=0.8,
-                   stats_overlay=True, skip_intro=True, fullscreen=True),
+                   stats_overlay=True, fullscreen=True),
     "High": dict(resolution="2560x1440", upscaler="fsr", fsr_quality="Quality", fsr4=True,
                  frame_generation=False, frame_cap="60 fps",
                  ray_tracing=False, reflections_hold=True, ambient=0.8,
-                 stats_overlay=True, skip_intro=True, fullscreen=True),
+                 stats_overlay=True, fullscreen=True),
     "Ultra": dict(resolution="3840x2160", upscaler="fsr", fsr_quality="Quality", fsr4=True,
                   frame_generation=False, frame_cap="60 fps",
                   ray_tracing=False, reflections_hold=True, ambient=0.8,
-                  stats_overlay=True, skip_intro=True, fullscreen=True),
+                  stats_overlay=True, fullscreen=True),
     # S70 and S700: the tested runs' settings (Slaktarn's RX 9070 XT, 9800X3D). S70: 1440p. S700: 4K
     # output rendered at 1440p; it uses up to 15.7 GB of the card's memory. Both with the title's own
     # upscaler and without frame generation, as Slaktarn chose on this base (2026-12-01): FSR 4 renders
@@ -621,11 +620,11 @@ PRESETS: dict[str, dict] = {
     "S70": dict(resolution="2560x1440", upscaler="game", fsr_quality="Quality", fsr4=True,
                 frame_generation=False, frame_cap="60 fps",
                 ray_tracing=False, reflections_hold=True, ambient=0.8,
-                stats_overlay=True, skip_intro=True, fullscreen=True),
+                stats_overlay=True, fullscreen=True),
     "S700": dict(resolution="3840x2160", upscaler="game", fsr_quality="Quality", fsr4=True,
                  frame_generation=False, frame_cap="60 fps",
                  ray_tracing=False, reflections_hold=True, ambient=0.8,
-                 stats_overlay=True, skip_intro=True, fullscreen=True),
+                 stats_overlay=True, fullscreen=True),
 }
 
 
@@ -720,7 +719,8 @@ def launch_env(s: Settings) -> dict[str, str]:
         "VICTORY_BVH_MISS": "1" if s.rt_off_shadows else "0",
         "VICTORY_RAYMISS_SKIP": "1" if s.sky_miss_skip else "0",
         "VICTORY_PANEL": ("compact" if s.stats_overlay_style == "compact" else "1") if s.stats_overlay else "0",
-        "SKIP_INTRO": "1" if s.skip_intro else "0",
+        # No skipping of the intro: it cut the game's video (green TVs) and pressed Enter by itself.
+        "SKIP_INTRO": "0",
         "GAME_DIR": str(s.game_path()),
         "VALHALLA_HOME": str(STORE),
         "VICTORY_ONE_PAD": "1",
@@ -1438,8 +1438,6 @@ def run_window() -> int:
             rows.add("Overlay style", "Compact is one small line; Full has the frame, the CPU, the GPU and memory. "
                      "Shift+F3 changes it while playing.",
                      self.stats_overlay_style)
-            self.skip_intro = Toggle()
-            rows.add("Skip the intro", "Presses Enter through the opening screens.", self.skip_intro)
             self.hw_log = Toggle()
             rows.add("Hardware log", "GPU and CPU once a second, beside the game's log.", self.hw_log)
             v.addStretch(1)
@@ -1613,7 +1611,7 @@ def run_window() -> int:
         def toggles(self) -> list:
             return [self.fullscreen, self.ui_4k, self.fsr4, self.fsr4_lite, self.frame_generation, self.reflections_hold, self.ray_tracing,
                     self.rt_off_shadows, self.sky_miss_skip, self.fg_vsync, self.tearing, *self.experiments.values(),
-                    self.stats_overlay, self.skip_intro, self.hw_log,
+                    self.stats_overlay, self.hw_log,
                     self.keyboard_mouse, self.mouse_invert_y, self.music]
 
         def connect_changes(self) -> None:
@@ -1650,7 +1648,6 @@ def run_window() -> int:
             self.fg_vsync.setChecked(s.fg_vsync)
             self.stats_overlay.setChecked(s.stats_overlay)
             self.stats_overlay_style.setCurrentIndex(max(0, self.stats_overlay_style.findData(s.stats_overlay_style)))
-            self.skip_intro.setChecked(s.skip_intro)
             self.hw_log.setChecked(s.hw_log)
             self.keyboard_mouse.setChecked(s.keyboard_mouse)
             self.mouse_sens.setValue(int(round(s.mouse_sens * 100)))
@@ -1691,7 +1688,6 @@ def run_window() -> int:
             s.fg_vsync = self.fg_vsync.isChecked()
             s.stats_overlay = self.stats_overlay.isChecked()
             s.stats_overlay_style = self.stats_overlay_style.currentData()
-            s.skip_intro = self.skip_intro.isChecked()
             s.hw_log = self.hw_log.isChecked()
             s.keyboard_mouse = self.keyboard_mouse.isChecked()
             s.mouse_sens = self.mouse_sens.value() / 100
@@ -1971,19 +1967,37 @@ def run_window() -> int:
             self.nav.button(4).setChecked(True)
             self.run_steps([["bash", str(BASE / "setup-driver.sh")]], dict(os.environ))
 
+        def tools_idle(self) -> None:
+            """The Tools buttons back, once no step runs."""
+            self.tool = None
+            self.prepare_button.setEnabled(True)
+            self.prepare_button.setText("Prepare")
+            self.setup_button.setEnabled(True)
+            self.setup_button.setText("Set up Proton")
+            self.driver_button.setEnabled(True)
+            self.driver_button.setText("Set up the driver")
+            self.dlls_button.setEnabled(True)
+            self.dlls_button.setText("Get the DLLs")
+            self.update_button.setText("Update")
+            self.update_button.setEnabled((ROOT / ".git").is_dir() and (ROOT / "install.sh").is_file())
+
+        def steps_failed(self, reason: str) -> None:
+            """A step failed: the steps after it are not run, nothing is called done and Play does not follow
+            (PR #45 by BottyIvan)."""
+            log(f"failed: {reason}")
+            self.tools_idle()
+            self.preparing = False
+            self.play_after_prepare = False
+            updating, self.updating = getattr(self, "updating", None), None
+            self.refresh()
+            self.tick()
+            self.console_out.appendPlainText(f"\nFailed: {reason}")
+            if updating is not None:
+                QMessageBox.warning(self, "Valhalla", f"The update failed: {reason}.\n\nIts output is in TOOLS.")
+
         def run_steps(self, steps: list[list[str]], env: dict[str, str]) -> None:
             if not steps:
-                self.tool = None
-                self.prepare_button.setEnabled(True)
-                self.prepare_button.setText("Prepare")
-                self.setup_button.setEnabled(True)
-                self.setup_button.setText("Set up Proton")
-                self.driver_button.setEnabled(True)
-                self.driver_button.setText("Set up the driver")
-                self.dlls_button.setEnabled(True)
-                self.dlls_button.setText("Get the DLLs")
-                self.update_button.setText("Update")
-                self.update_button.setEnabled((ROOT / ".git").is_dir() and (ROOT / "install.sh").is_file())
+                self.tools_idle()
                 if getattr(self, "preparing", False):
                     self.preparing = False
                     if shaders_prepared():
@@ -2018,11 +2032,23 @@ def run_window() -> int:
                 log(text)
             proc.readyReadStandardOutput.connect(said)
 
-            def done(code: int, *_: object) -> None:
+            def done(code: int, status: QProcess.ExitStatus) -> None:
                 log(f"ended, code {code}: {' '.join(steps[0][1:])}")
-                if not self.closing:  # (a window being closed has no buttons left to set)
+                if self.tool is not proc or self.closing:  # (a window being closed has no buttons left to set)
+                    return
+                name = next((Path(a).name for a in steps[0] if a.endswith(".sh")), Path(steps[0][0]).name)
+                if status != QProcess.ExitStatus.NormalExit:
+                    self.steps_failed(f"{name} crashed (code {code})")
+                elif code != 0:
+                    self.steps_failed(f"{name} ended with code {code}")
+                else:
                     self.run_steps(steps[1:], env)
             proc.finished.connect(done)
+
+            def not_started(error: QProcess.ProcessError) -> None:
+                if error == QProcess.ProcessError.FailedToStart and self.tool is proc and not self.closing:
+                    self.steps_failed(f"could not start {steps[0][0]}: {proc.errorString()}")
+            proc.errorOccurred.connect(not_started)
             log("$ " + " ".join(steps[0][1:]))
             self.console_out.appendPlainText("$ " + " ".join(steps[0][1:]))
             self.tool = proc
@@ -2468,7 +2494,7 @@ def selftest() -> int:
     # Every variable any setting sets is read: by the runtime's sources, the
     # launch scripts, or Proton (the FSR 4 upgrade).
     every = Settings(upscaler="fsr", fsr4=True, frame_generation=True, ray_tracing=True,
-                     stats_overlay=False, skip_intro=False)
+                     stats_overlay=False)
     names = set(launch_env(every)) | {"NO_HW_LOG"}
     # (VALHALLA_SOURCE: another checkout, for a branch that is not merged yet.)
     tree = Path(os.environ.get("VALHALLA_SOURCE") or BASE.parent)

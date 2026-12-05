@@ -5097,7 +5097,8 @@ fn kin(old: &View, new: &View) -> Kin {
 /// or size, while the card has room; 2: any of the same dimension, and one
 /// of the same kind even while the card is short of room (keeping a texture
 /// that is already there costs nothing; dropping it made it black for a
-/// moment); 0: none, it reads as zeros, then as the neutral texture. 2 is
+/// moment); 3: as 2, and any of the same dimension even while short of room;
+/// 0: none, it reads as zeros, then as the neutral texture. 2 is
 /// jaxe's (eikkapine/jaxe, `JAXE_KEEP_SHOWN=2` and its `room_ok`,
 /// GPL-3.0-or-later).
 fn keep_shown() -> u8 {
@@ -5106,7 +5107,7 @@ fn keep_shown() -> u8 {
         let keep = std::env::var("VICTORY_KEEP_SHOWN")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .filter(|v| *v <= 2)
+            .filter(|v| *v <= 3)
             .unwrap_or(1);
         if keep != 1 {
             tracing::info!(keep, "slots written with another texture keep what they show (VICTORY_KEEP_SHOWN)");
@@ -5123,7 +5124,11 @@ fn keeps(kin: Kin) -> bool {
 
 /// [`keeps`] by the setting and whether the card had room lately.
 fn keeps_with(kin: Kin, keep: u8, room: bool) -> bool {
-    kin.kept(keep) && (room || keep >= 2 && matches!(kin, Kin::Moved | Kin::Sized))
+    // 3: every kind 2 keeps, whatever the room (lobomfz/VIctory-xmem#503 by
+    // YaBulochka: with the texture line at 86-93 % of the budget the room test
+    // failed most of the time, and 79-86 % of waiting slots showed neutral grey
+    // for a frame or two; 55 % with it). One more texture alive per waiting slot.
+    kin.kept(keep) && (room || keep >= 3 || keep >= 2 && matches!(kin, Kin::Moved | Kin::Sized))
 }
 
 /// Slots that showed a texture and were written with a view of another,
@@ -6378,6 +6383,8 @@ mod tests {
         assert!(keeps_with(Kin::Moved, 2, false) && keeps_with(Kin::Sized, 2, false));
         assert!(!keeps_with(Kin::Other, 2, false) && keeps_with(Kin::Other, 2, true));
         assert!(!keeps_with(Kin::None, 2, true));
+        assert!(keeps_with(Kin::Other, 3, false) && keeps_with(Kin::Moved, 3, false));
+        assert!(!keeps_with(Kin::None, 3, false));
         // 0: never.
         assert!(!keeps_with(Kin::Moved, 0, true));
     }

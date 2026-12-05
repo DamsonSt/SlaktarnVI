@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=SlaktarnVI
+GenericName=Valhalla launcher
+Comment=Xbox Series compatibility layer for Linux and AMD Radeon
+Exec=valhalla.sh
+Icon=applications-games
+Terminal=false
+Categories=Game;

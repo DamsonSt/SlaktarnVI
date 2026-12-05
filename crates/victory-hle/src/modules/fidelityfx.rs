@@ -709,6 +709,31 @@ fn made(context: *mut *mut c_void) -> bool {
     !context.is_null() && !unsafe { *context }.is_null()
 }
 
+/// Every 600th upscaling: how many of them came with no jitter at all. FidelityFX rebuilds
+/// detail from the sub-pixel shifts of the camera; with none, every mode looks alike and soft
+/// (issue #48 of the public repository).
+fn jitter_census(jitter: [f32; 2]) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static ALL: AtomicU64 = AtomicU64::new(0);
+    static ZERO: AtomicU64 = AtomicU64::new(0);
+    let zero = jitter[0] == 0.0 && jitter[1] == 0.0;
+    let zeros = if zero { ZERO.fetch_add(1, Relaxed) + 1 } else { ZERO.load(Relaxed) };
+    let all = ALL.fetch_add(1, Relaxed) + 1;
+    if all % 600 == 0 {
+        tracing::info!(all, zeros, last = ?jitter, "FidelityFX: upscalings without jitter");
+    }
+}
+
+/// Every 600th jitter offset the host answered: what the title was told.
+fn offset_census(index: i32, phases: i32, offset: [f32; 2]) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+    let asked = ASKED.fetch_add(1, Relaxed) + 1;
+    if asked % 600 == 1 {
+        tracing::info!(asked, index, phases, ?offset, "FidelityFX: jitter offset the title asked for");
+    }
+}
+
 /// Answers a jitter query with `ask` (the host); if that fails, as FidelityFX
 /// would. The code is the host's.
 ///
@@ -737,6 +762,13 @@ unsafe fn answer_jitter(desc: *mut Header, ask: impl FnOnce(*mut Header) -> u32)
         return code;
     }
     let code = ask(desc);
+    if code == OK {
+        let q = unsafe { &*desc.cast::<JitterOffset>() };
+        if !q.x.is_null() && !q.y.is_null() {
+            // SAFETY: the caller's promise; the host wrote them.
+            offset_census(q.index, q.phases, unsafe { [*q.x, *q.y] });
+        }
+    }
     if code != OK {
         let q = unsafe { &*desc.cast::<JitterOffset>() };
         let [x, y] = jitter(q.index, q.phases);
@@ -903,6 +935,7 @@ fn record_dispatch(
             title.resources[2].resource.cast::<Object>(),
             frame_inputs(&title, ctx.creation.description.flags),
         );
+        jitter_census(dispatch.jitter);
         ctx.first_dispatch.call_once(|| {
             tracing::info!(render = ?dispatch.render_size, output = ?output_size, ?backing_extents,
                 jitter = ?dispatch.jitter, motion_vector_scale = ?dispatch.motion_scale,

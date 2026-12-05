@@ -76,7 +76,7 @@ if (( ${#missing[@]} )); then
     fail "missing: ${missing[*]}
   Arch/CachyOS: sudo pacman -S --needed base-devel git ninja glslang python libdrm zlib zstd libelf expat wayland libx11 libxcb xcb-util-keysyms libxshmfence libxrandr spirv-tools
   Fedora: sudo dnf install git gcc gcc-c++ ninja-build glslang flex bison python3 libdrm-devel zlib-devel libzstd-devel elfutils-libelf-devel expat-devel systemd-devel wayland-devel libX11-devel libxcb-devel xcb-util-keysyms-devel libxshmfence-devel libXrandr-devel spirv-tools-devel
-  Debian/Ubuntu: sudo apt install git build-essential ninja-build glslang-tools flex bison pkg-config python3-venv libdrm-dev zlib1g-dev libzstd-dev libelf-dev libexpat1-dev libudev-dev libwayland-dev libx11-dev libx11-xcb-dev libxcb1-dev libxcb-randr0-dev libxcb-keysyms1-dev libxcb-dri3-dev libxcb-present-dev libxcb-shm0-dev libxcb-sync-dev libxcb-xfixes0-dev libxshmfence-dev libxrandr-dev spirv-tools
+  Debian/Ubuntu: sudo apt install git build-essential ninja-build glslang-tools flex bison pkg-config python3-venv libdrm-dev zlib1g-dev libzstd-dev libelf-dev libexpat1-dev libudev-dev libwayland-dev libx11-dev libx11-xcb-dev libxcb1-dev libxcb-randr0-dev libxcb-keysyms1-dev libxcb-dri3-dev libxcb-present-dev libxcb-shm0-dev libxcb-sync-dev libxcb-xfixes0-dev libxshmfence-dev libxrandr-dev spirv-tools-dev
   Bazzite: inside a distrobox (Fedora) with Fedora's line. Then start this again."
 fi
 mkdir -p "$WORK" "$(dirname "$TARGET")"

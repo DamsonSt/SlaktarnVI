@@ -103,7 +103,10 @@ if (( do_d3d )); then fetch "$D3DCOMPILER_URL" "$D3DCOMPILER_SUM" "$MS/d3dcompil
 if (( do_dxil )); then
     fetch "$DXC_URL" "$DXC_SUM" "$WORK/dxc.zip"
     rm -rf "$WORK/dxc"
-    unzip -q -o -j "$WORK/dxc.zip" 'bin/x64/dxil.dll' -d "$WORK/dxc" || fail "no bin/x64/dxil.dll in the DirectX Shader Compiler's zip"
+    # The zip is made on Windows: its names may use backslashes (bin\x64\dxil.dll), so '?' matches
+    # either separator, and unzip's exit code 1 (only a warning about those backslashes) is not a failure.
+    rc=0; unzip -q -o -j "$WORK/dxc.zip" 'bin?x64?dxil.dll' -d "$WORK/dxc" || rc=$?
+    (( rc <= 1 )) && [[ -s "$WORK/dxc/dxil.dll" ]] || fail "no bin/x64/dxil.dll in the DirectX Shader Compiler's zip (unzip code $rc)"
     mv -f "$WORK/dxc/dxil.dll" "$MS/dxil.dll"
     rm -rf "$WORK/dxc" "$WORK/dxc.zip"
 fi

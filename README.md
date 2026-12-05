@@ -23,10 +23,27 @@
 
 ---
 
-> [!WARNING]
-> **Linux only, AMD Radeon only.** This build runs under Proton on Linux with a copy of Mesa's AMD
-> driver that it builds for itself. **Windows, NVIDIA and Intel are not supported**, and on this base
-> they cannot be: the program relies on that driver. Please use a project made for your system.
+> [!CAUTION]
+> ## Linux and AMD Radeon only
+>
+> | Your PC | Does SlaktarnVI run? |
+> |---|---|
+> | **Linux** with an **AMD Radeon** card (8 GB or more, resizable BAR on; tested on RDNA 4, RDNA 3 recommended too, RDNA 2 reported to run) | **Yes** |
+> | Windows, with any card | **No** |
+> | Linux with an NVIDIA or Intel card | **No** |
+> | Steam Deck or other AMD handhelds | Not tested |
+>
+> The program runs under Proton with a copy of Mesa's AMD driver (RADV) that it builds for itself, and it
+> relies on that driver: the game's memory is mapped straight into the card. Windows' drivers and NVIDIA's
+> cannot do that, so on this base those systems **cannot** be supported, not "not yet".
+>
+> **Installing through a launcher does not change this.** Launchers that list many projects (VILauncher,
+> i95, ViceLauncher and others) may offer SlaktarnVI on Windows too: there it stops at the start with
+> "unified memory is not there", and since 2026-12-05 the log says plainly that Windows is not supported.
+> On Windows or with an NVIDIA card, please choose a project made for your system.
+>
+> When you report a problem or rate this project, please say your system: reports from Windows or NVIDIA
+> describe a PC it was never made for.
 
 > [!IMPORTANT]
 > **No game files, code or assets are in this repository, and no binaries built from them.**
@@ -44,10 +61,12 @@ forks with their authors' names ([Credits](#credits-and-license)).
 
 **1. Before you begin**
 
+- **Linux**: Arch or CachyOS, Fedora, Debian or Ubuntu (Bazzite inside a Fedora distrobox). Not Windows.
 - An **AMD Radeon** card (RDNA 3 or 4 recommended) with **resizable BAR** on: in the BIOS, "Above 4G Decoding"
   and "Re-Size BAR" (or "Smart Access Memory").
+- **16 GB of RAM** at least (32 GB recommended): the game needs about 12 GB of it free when it starts.
 - **Steam** with **Proton Experimental** installed: in Steam, Library, search "Proton Experimental", Install.
-- Your own copy of the game.
+- Your own copy of the game, **version 1.0.2.1**: the fixes are made for that build, and another one stops at the start.
 
 **2. Open a terminal and paste this**
 
@@ -57,6 +76,13 @@ curl -fsSL https://raw.githubusercontent.com/Slaktarn700/SlaktarnVI/main/install
 
 Answer its questions. It asks before it installs anything (sudo then asks for your password) and where your
 game is. The first time takes 20 to 40 minutes.
+
+You do **not** download anything else by hand: the command gets everything itself, each file from its maker's
+own release and kept only if its checksum matches. That includes the Windows DLLs the game needs (Microsoft's
+`d3dcompiler_47.dll` and `dxil.dll`, AMD's FidelityFX `amd_fidelityfx_upscaler_dx12.dll` and
+`amd_fidelityfx_framegeneration_dx12.dll`), the driver copy and Proton, all built or fetched for you. Only Steam's
+Proton Experimental (step 1) and your game files are yours to provide. If a DLL is ever reported missing, the
+launcher's **TOOLS, Get the DLLs** fetches it again.
 
 **3. Play**
 
@@ -78,7 +104,7 @@ To update later, paste the same command again.
 | **Screens** | Windowed or borderless full screen; on an ultrawide screen the picture keeps its shape, with black bars beside it |
 | **Launcher** | Presets, resolution, upscaler, controls, the driver and Proton set-up, shader and pipeline preparation, logs, launcher music (a file of your own, from a chosen second, looped, with volume and mute) |
 | **Numbers on screen** | F3: rendered and displayed rate, upscaler, frame time, 30 s high, low and average, draws, CPU, GPU, RAM, VRAM |
-| **Ray tracing** | Works, slower by about a third, with picture problems: off in the presets |
+| **Ray tracing** | Works, about 40% slower (22.6 against 38 fps in two short drives from the same save, 2026-12-05) and with picture problems: off in the presets |
 
 ## Status
 
@@ -100,9 +126,43 @@ The two releases differ in base and in upscaler (the previous one used FSR 4 Qua
 the title's own), so the comparison is of what you get, not of equal work. Scene cuts still drop for a
 moment. The goal is a steady 30 real frames a second without ray tracing, then with it.
 
+> [!NOTE]
+> **Ratings on community trackers are mostly of the previous release.** The reports there (8 to 11 fps) were
+> made before 2026-12-02, with ray tracing on (the S70 preset had it on until 2026-12-01), and close to half of
+> them from Windows or NVIDIA, which this project does not support. If you test the current release, a new
+> report with your system named helps everyone.
+
 ### What is new
 
 <details open>
+<summary><b>2026-12-05: the long-session crash, less memory, no indoor specks</b></summary>
+
+- **The crash after 10 to 90 minutes** (`unhandled exception ... +0x2215c35`, also `+0xad533c` and
+  `+0x2626911`): two of the title's worker threads could change the same entry of its own memory allocator at
+  once, which broke its lists; the title then hung until its watchdog ended it. The entry is now changed under
+  the title's own lock. From VIctory-xmem (#466 by vMohammad24); reported gone after hours of play there. Here:
+  both patches apply to the 1.0.2.1 executable; please report if it still happens.
+- **1.5 GB less video memory**: the title's textures are placed with tight alignment where the driver allows
+  it, and upload buffers are used again instead of made anew (both from VIctory-xmem, by Jenslee Dsouza).
+  Measured here at the same spot: 11.9 GB in use instead of 13.4 GB, textures let go for lack of room 192 MB
+  instead of 2,178 MB, the same frame rate.
+- **No glowing dust and haze indoors**: without ray tracing, the title lit indoor dust and smoke with the
+  open sky's light (white specks, a pale veil). That light is now held to the light around
+  (`VICTORY_AMBIENT_ALPHA`, on; `0` for the old look). From VIctory-xmem (by Spel0).
+- **FSR Ultra Performance is gone from the launcher**: the program takes render scales from 0.5 to 1.0, so it
+  was refused and the game rendered at full size. The other modes were checked: Performance renders
+  1280x720 for a 2560x1440 picture. (This fork keeps Ultra Performance: here the program takes scales down to a third, and
+  adds 45% and 37.5%.)
+- **"Skip the intro" is gone from the launcher:** it cut the game's video (green TVs) and pressed Enter by
+  itself through the menus. The game now always starts as on the console.
+- Two switches to try, off by default: `VICTORY_KEEP_SHOWN=3` (a waiting texture slot keeps its picture even
+  when the card is short of memory; from VIctory-xmem #503) and `VICTORY_HDR_CLAMP=1` (bright pixels held to
+  the console's range, against glitter; from ReVIctory). The second makes the first start translate the
+  shaders again.
+
+</details>
+
+<details>
 <summary><b>2026-12-02: a new base, steadier light, fewer flashes</b></summary>
 
 - **A new base: VIctory-xmem.** The title's memory is mapped straight into the card by a patched RADV
@@ -181,17 +241,22 @@ moment. The goal is a steady 30 real frames a second without ray tracing, then w
 
 ### Known problems
 
+- **The crash after 10 to 90 minutes** (`+0x2215c35`) has a fix in 2026-12-05.2 that is reported to work after
+  hours of play elsewhere; tested here only in short runs. Please report if it still happens ([#49](https://github.com/Slaktarn700/SlaktarnVI/issues/49)).
+- AMD FSR can look soft in every mode ([#48](https://github.com/Slaktarn700/SlaktarnVI/issues/48)): the render size changes with the mode as
+  it should; whether the title moves its camera by the sub-pixel steps FSR needs is being looked into.
+- Water was seen to disappear for good during a jet ski mission on the High preset ([#55](https://github.com/Slaktarn700/SlaktarnVI/issues/55)), and an indoor wall
+  to turn dark ([#50](https://github.com/Slaktarn700/SlaktarnVI/issues/50)): not reproduced yet.
 - Scene cuts drop the frame rate for a moment; the first start prepares every pipeline (several minutes).
 - Without ray tracing the light still follows the title's own exposure (its eye adaptation) and, out of
   doors, its own sky light, which change with the view. Ceilings can look dark when you look up while facing
   a bright window.
-- Bright dust specks float in some sunlit rooms.
 - Textures can still arrive late or flash for a moment in places; please report where.
 - Ray tracing is slow and has picture problems.
 - Keyboard and mouse: some button meanings are guesses (change them in `keys.txt`); in vehicles the mouse
   buttons do nothing yet.
-- Not supported: Windows, NVIDIA, Intel. Not tested here: AMD cards other than RDNA 4. Several fixes came from
-  people who reported them.
+- Not supported: Windows, NVIDIA, Intel ([above](#linux-and-amd-radeon-only)). Not tested here: AMD cards other
+  than RDNA 4. Several fixes came from people who reported them.
 
 ## Quick start
 
@@ -220,6 +285,22 @@ you say yes to installing packages or rustup. In a clone, `./install.sh` does th
 `--dir`, `--yes` (yes to every question), `--check` (says what is there and what is missing, changes nothing),
 `--no-fsr`, `--no-proton`, `--no-prepare`, `--no-menu`, `--no-launch`; `--help` lists them. The first run takes 20 to
 40 minutes and roughly 1 to 2 GB of downloads: the driver and Proton are built from source.
+
+### Desktop entry for a manual build
+
+The generic [`linux/slaktarnvi.desktop`](linux/slaktarnvi.desktop) starts `valhalla.sh` from the
+desktop session's `PATH`. After setting up the launcher and its dependencies, install it for your
+user from the repository root:
+
+```bash
+mkdir -p "$HOME/.local/bin" "${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+ln -s "$PWD/linux/valhalla.sh" "$HOME/.local/bin/valhalla.sh"
+cp linux/slaktarnvi.desktop "${XDG_DATA_HOME:-$HOME/.local/share}/applications/"
+```
+
+Ensure `~/.local/bin` is in the desktop session's `PATH` (a terminal-only `PATH` change is not
+enough), and keep the source folder in place. If you move it, update the symlink. Alternatively,
+`./install.sh` creates a menu entry with an absolute path.
 
 The steps it runs, to do them by hand:
 
@@ -482,7 +563,7 @@ What the launcher sets, for runs without it. Any of these in the environment win
 | `VICTORY_LOW_MEMORY=0` | Title memory below 4 GiB is reached through copies, not in place (the launcher: Copy low memory) |
 | `VICTORY_SKIP_PIPELINES=<hashes>` | Draws and dispatches of these shaders are left out; the log says which of them the title has (the launcher: Leave out heat haze) |
 | `VICTORY_PASS_TIMES=1` | Diagnostics build only: the card's time by group and pipeline in the log; `linux/pass-times.py` adds it up |
-| `VICTORY_SKIP_BINK=intro` | Skip the movies of the first 90 s (logos, intro); `intro,<seconds>` for another time; `1` every movie that plays once (the TVs too), `all` the menu's too (launcher: Skip the intro) |
+| `VICTORY_SKIP_BINK=intro` | Skip the movies of the first 90 s (logos, intro); `intro,<seconds>` for another time; `1` every movie that plays once (the TVs too), `all` the menu's too (not used by the launcher) |
 | `RT=1` | The title's ray tracing |
 
 ### Frame rate
@@ -506,13 +587,20 @@ All but tearing are off, or left to the title, unless set. Launcher: Graphics (d
 
 | What you see | Try |
 |---|---|
+| **On Windows:** "unified memory is not there", or "Windows is not supported" | This project runs on Linux with an AMD card only ([above](#linux-and-amd-radeon-only)), also when a launcher offers it on Windows |
+| Ubuntu or Debian: "still missing: SPIRV-Tools" although `spirv-tools` is installed | Update: the check needs `spirv-tools-dev` (fixed 2026-12-05); or `sudo apt install spirv-tools-dev` |
+| "no bin/x64/dxil.dll in the DirectX Shader Compiler's zip" | Update: Microsoft's zip names its files with backslashes (fixed 2026-12-05) |
+| The log says "outside the image" for every patch and the game stops at the start | Your game executable is not build 1.0.2.1; use that version |
+| Shaders not prepared: "files read 0, walk errors 1" | The game folder's name ends with a dot or a space, which Wine drops: rename the folder and choose it again |
 | `cargo install cargo-xwin` fails, or the build says `can't find crate for core` or that the target `x86_64-pc-windows-msvc` is not installed | Your distribution's Rust is in use: install rustup and use `./linux/setup-build.sh` (step 1). A `linker cc not found`: install a C compiler |
 | It does not start | The launcher says why; also Tools, "The launcher's log" |
 | "The driver is not built yet" or "of another patch" | Run `./linux/setup-driver.sh` (again after an update) |
+| "not enough free memory: ... (12 GB or more are needed)" | Close other programs; the game needs about 12 GB of RAM free |
 | "Resizable BAR is off" | Turn on "Above 4G Decoding" and "Re-Size BAR" in the BIOS |
 | World black under the interface | `./linux/setup-dlls.sh` (step 4): the 10.0.x `d3dcompiler_47.dll` |
 | Very slow while driving | The [Proton patches](docs/proton-patches.md); ray tracing off |
-| TVs show a green, glitching picture | Update (TOOLS, Update): "Skip the intro" now skips only the first 90 seconds' movies |
+| TVs show a green, glitching picture, or the menus click through by themselves | Update (TOOLS, Update): the launcher no longer has "Skip the intro" (2026-12-05), which cut the game's video and pressed Enter for you |
+| A crash after 10 to 90 minutes, `unhandled exception ... +0x2215c35` | Update to 2026-12-05.2 or later (TOOLS, Update); if it still happens, Copy a report into [#49](https://github.com/Slaktarn700/SlaktarnVI/issues/49) |
 | It ends without a word | Started from VS Code or another Electron program, it can inherit a realtime limit of 0 and the kernel ends it (found by Fedalv): start it from a terminal of its own or the desktop's menu |
 | Mouse stuck, or the wrong keys | Alt+Tab or F2; Caps Lock for the other layout; check `keys.txt` |
 | W fires on foot | The vehicle keys are in use: Caps Lock |
@@ -556,11 +644,15 @@ GPL-3.0-or-later, as VIctory and VIctory-xmem (see [LICENSE](LICENSE)).
   [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors, through the forks of avatarmanz,
   fxceless, DexNom, Belobug, FQY55kai, myokex, triippywhale, trustno1-coder, PastiiJay, Geckomacabre and
   cxy0072019-sketch.
-- **Taken into this fork, under their authors' names:** ARustyOven, Bushyon, TreXito, psychonaut0, Not4Eric,
-  MathiewMay, LOCKhart07, k-qno1, Unverifiedd; earlier Timmybread22, BottyIvan and Molier.
+- **Taken into this fork, under their authors' names:** vMohammad24 (the range allocator fix, the long-session
+  crash), Jenslee Dsouza (tight texture placement, upload buffers used again), Spel0 (indoor dust light),
+  YaBulochka (textures kept while waiting), ARustyOven, Bushyon, TreXito, psychonaut0, Not4Eric, MathiewMay,
+  LOCKhart07, k-qno1, Unverifiedd; BottyIvan (the desktop entry, Tools steps that stop on a failure, full
+  screen, the compact overlay); earlier Timmybread22 and Molier.
 - **Ideas and code ported by hand, credited in the code:** ReVIctory by ReTerryDavis and zeex64 (the
-  title's camera, light rules), foxhound by readmet3xt-lab (partly mapped textures), jaxe by eikkapine (keeping
+  title's camera, light rules, the HDR clamp from MiniVI), foxhound by readmet3xt-lab (partly mapped textures), jaxe by eikkapine (keeping
   textures shown, the grey stand-in's alpha), Leila by tshado (grey for waiting slots), VIctory-Belobug-AMD by
   beloooo (the stand-in light), and the forks of ivall, HexNomad23, fcompanies, MJ26gaming and borntofrag34.
 
-Thank you to everyone who reports, measures and sends patches.
+Thank you to everyone who reports, measures and sends patches, among them fasjgkgjalksjkgau, who found why
+`dxil.dll` was not found, and the testers whose logs led to the fixes above.
